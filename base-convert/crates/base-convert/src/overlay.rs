@@ -898,6 +898,8 @@ fn overlay_context(
         .find(|e| is_canonical_quant(e.dtype))
         .map(|e| target_for(e.dtype))
         .unwrap_or(TargetScheme::Bf16);
+    // Materialize a tied head only when the overlay explicitly names its canonical copy.
+    let synth_tied_head = entries.iter().any(|e| e.name == "lm_head.weight");
     let plan = OverlayPlan {
         entries: entries.into_iter().map(|e| (e.name.clone(), e)).collect(),
         spec_json,
@@ -925,7 +927,7 @@ fn overlay_context(
         mtp_draft_ranking: None,
         mtp_draft_vocab: None,
         kquant_passthrough: false,
-        synth_tied_head: false,
+        synth_tied_head,
         mlx_passthrough: false,
         validate: false,
         direct_write: false,
@@ -1603,6 +1605,16 @@ pub(crate) fn write_st(path: &std::path::Path, tensors: &[(&str, &str, Vec<u64>,
 mod tests {
     use super::*;
     use base_format::ScaleDtype;
+
+    #[test]
+    fn overlay_materializes_only_an_explicit_tied_head() {
+        for (name, expected) in [("lm_head.weight", true), ("embed_tokens.weight", false)] {
+            let spec = serde_json::json!({"tensors": {name: {"dtype": "f16"}}});
+            let entries = parse_overlay_spec(&spec).unwrap();
+            let ctx = overlay_context(entries, spec, None, 0, false).unwrap();
+            assert_eq!(ctx.synth_tied_head, expected);
+        }
+    }
 
     fn randv(n: usize, seed: &mut u64, amp: f32) -> Vec<f32> {
         (0..n)
