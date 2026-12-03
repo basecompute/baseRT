@@ -531,6 +531,7 @@ pub(crate) mod fixtures {
             speculator: None,
             calibration: None,
             provenance: None,
+            activations: None,
             sig: None,
         }
     }
@@ -559,6 +560,7 @@ pub(crate) mod fixtures {
             source_ggml_type: None,
             algo: None,
             awq_alpha: None,
+            block: None,
         }
     }
 

@@ -9,6 +9,8 @@ mod lora;
 mod overlay;
 mod selfupdate;
 mod serve;
+#[cfg(test)]
+mod store_tests;
 mod superfluid;
 
 /// Hand-written top-level help: the runtime commands are dispatched via
@@ -33,6 +35,7 @@ Manage models:
 
 Convert & author:
   convert     Convert a GGUF / safetensors model to `.base`
+  formats     What `convert --store` can store, per vendor format (JSON)
   inspect     Summarize a `.base` file (header, tensors, metadata)
   sign        Sign a `.base` file
   verify      Verify a signed `.base` file
@@ -114,6 +117,11 @@ enum Cmd {
     /// Print the canonical tensor inventory and the AWQ fold groups the
     /// converter would form for an HF checkpoint (JSON).
     Inventory(InventoryArgs),
+    /// Print what the converter can store: per vendor source format
+    /// (fp8, nvfp4, mxfp8) whether `--store dense` decodes it and the
+    /// `.base` dtype `--store original` writes, and every `.base` dtype the
+    /// converter writes (JSON; static, no checkpoint needed).
+    Formats(FormatsArgs),
     /// Runtime commands — `serve`, `chat`, `complete`, `bench`, … — handled
     /// by the BaseRT runtime (dispatched in `hub::dispatch_external`).
     #[command(external_subcommand)]
@@ -363,6 +371,112 @@ struct ConvertArgs {
     /// AWQ rotation path (this flag takes precedence).
     #[arg(long)]
     imatrix: bool,
+
+    /// How the checkpoint's vendor-quantized tensors are stored
+    /// (STORE_CONTRACT.md §2): `dense` (the default) decodes each one
+    /// exactly, in its format's own order, to f32 and hands it to the target
+    /// like any f32 source (under `--target bf16`: f16 when every value is
+    /// f16-exact, else f32); `original` transplants every one's bytes into
+    /// its `.base` vendor dtype (fp8 → `fp8_e4m3`, nvfp4 → `nvfp4`, mxfp8 →
+    /// `mxfp8`), never decoded nor requantized; `original:<fmt>[,<fmt>…]`
+    /// (fmt ∈ fp8, nvfp4, mxfp8) transplants the listed formats and decodes
+    /// the rest. bf16 / f16 / f32 tensors are the same under every policy.
+    /// A policy the converter cannot honour is refused (exit 1, message
+    /// starting `store:`).
+    #[arg(long, value_name = "POLICY", default_value = "dense")]
+    store: String,
+
+    /// The declared activation quantization (autoadd's spec.json
+    /// `activations`), recorded verbatim as the header's top-level
+    /// `activations`: inline JSON, or `@<path>` to a JSON file. `null`
+    /// records `"activations": null` (none declared); absent, the key is
+    /// not written (read as null).
+    #[arg(long, value_name = "JSON")]
+    activations: Option<String>,
+}
+
+/// A `--store` refusal: printed on its own (it starts `store:`) and the
+/// process exits 1, whatever context the error picked up on the way out.
+#[derive(Debug)]
+struct StoreRefusal(String);
+
+impl std::fmt::Display for StoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreRefusal {}
+
+fn store_refusal(msg: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(StoreRefusal(format!("store: {msg}")))
+}
+
+/// The parsed `--store` policy: which vendor formats are stored original.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StorePolicy {
+    original: std::collections::BTreeSet<base_readers::hf::VendorFormat>,
+}
+
+impl StorePolicy {
+    /// `dense | original | original:<fmt>[,<fmt>…]`, fmt ∈ {fp8, nvfp4, mxfp8}.
+    fn parse(text: &str) -> Result<Self> {
+        use base_readers::hf::VendorFormat;
+        let all = || {
+            VendorFormat::ALL
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let original = match text.trim() {
+            "dense" => Default::default(),
+            "original" => VendorFormat::ALL.into_iter().collect(),
+            t => {
+                let Some(list) = t.strip_prefix("original:") else {
+                    return Err(store_refusal(format!(
+                        "unknown policy {t:?} (dense | original | original:<fmt>[,<fmt>…], fmt ∈ {{{}}})",
+                        all()
+                    )));
+                };
+                let mut set = std::collections::BTreeSet::new();
+                for f in list.split(',').map(str::trim) {
+                    let fmt = VendorFormat::from_name(f).ok_or_else(|| {
+                        store_refusal(format!("unknown format {f:?} in {t:?} (one of {})", all()))
+                    })?;
+                    set.insert(fmt);
+                }
+                set
+            }
+        };
+        Ok(StorePolicy { original })
+    }
+
+    fn stores_original(&self, f: base_readers::hf::VendorFormat) -> bool {
+        self.original.contains(&f)
+    }
+
+    /// The policy's provenance word for a format.
+    fn store_word(&self, f: base_readers::hf::VendorFormat) -> &'static str {
+        if self.stores_original(f) {
+            "original"
+        } else {
+            "dense"
+        }
+    }
+}
+
+/// `--activations`: inline JSON or `@path`.
+fn parse_activations(arg: Option<&str>) -> Result<Option<serde_json::Value>> {
+    let Some(a) = arg else { return Ok(None) };
+    let text = match a.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading --activations {path}"))?,
+        None => a.to_string(),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("--activations is not JSON: {text:?}"))?;
+    Ok(Some(v))
 }
 
 #[derive(Parser, Debug)]
@@ -437,6 +551,61 @@ struct AwqSearchArgs {
 struct FingerprintArgs {
     /// HF checkpoint directory.
     input: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct FormatsArgs {
+    /// Print JSON (the only output form; accepted for scripts that pass it).
+    #[arg(long)]
+    json: bool,
+}
+
+/// `basert formats --json`: the converter's store capabilities.
+fn formats_json() -> serde_json::Value {
+    use base_readers::hf::VendorFormat;
+    let mut store = serde_json::Map::new();
+    for f in VendorFormat::ALL {
+        let mut e = serde_json::json!({
+            "dense": true,
+            "original": f.stored_dtype(),
+        });
+        if f == VendorFormat::Nvfp4 {
+            e["flavours"] = serde_json::json!(["modelopt", "stacked"]);
+        }
+        if f == VendorFormat::Fp8 {
+            e["scales"] = serde_json::json!(["block", "per_tensor"]);
+        }
+        store.insert(f.name().to_string(), e);
+    }
+    use base_format::TensorDtype as D;
+    let dtypes = [
+        D::F16,
+        D::Bf16,
+        D::F32,
+        D::BaseQ2,
+        D::BaseQ3,
+        D::BaseQ4,
+        D::BaseQ5,
+        D::BaseQ6,
+        D::BaseQ8,
+        D::Mxfp4,
+        D::Nvfp4,
+        D::Mxfp8,
+        D::Fp8E4m3,
+    ];
+    serde_json::json!({
+        "schema": 1,
+        "policy": "dense | original | original:<fmt>[,<fmt>…]",
+        "store": store,
+        "dtypes": dtypes,
+        "row_permutations": ["interleave_rows"],
+        "activations_flag": "--activations <json | @path>",
+    })
+}
+
+fn cmd_formats(_args: FormatsArgs) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&formats_json())?);
+    Ok(())
 }
 
 #[derive(Parser, Debug)]
@@ -616,7 +785,20 @@ fn main() -> Result<()> {
     }
     selfupdate::at_launch(argv.get(1..).unwrap_or_default(), no_update);
     let args = Args::parse_from(&argv);
-    match args.cmd {
+    let result = run(args.cmd);
+    if let Err(e) = &result {
+        // A `--store` refusal prints as itself, `store: …`, never wrapped.
+        if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<StoreRefusal>()) {
+            eprintln!("{r}");
+            std::process::exit(1);
+        }
+    }
+    result
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Formats(a) => cmd_formats(a),
         Cmd::Convert(a) => cmd_convert(a),
         Cmd::ConvertLora(a) => lora::cmd_convert_lora(a),
         Cmd::Sign(a) => cmd_sign(a),
@@ -1011,6 +1193,7 @@ fn convert_gguf(
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: ctx.activations.clone(),
         sig: None,
     };
 
@@ -1217,6 +1400,7 @@ fn convert_gguf(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             let data: Vec<u8> = f32s.iter().flat_map(|f| f.to_le_bytes()).collect();
             entry.length = data.len() as u64;
@@ -1257,6 +1441,7 @@ fn convert_gguf(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             (entry, bytes)
         } else if is_embedding {
@@ -1324,6 +1509,7 @@ fn convert_gguf(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             entry.length = data.len() as u64;
             (entry, data)
@@ -1388,6 +1574,7 @@ fn convert_gguf(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             let _ = entry.length; // length will be overwritten by writer
             entry.length = data.len() as u64;
@@ -1563,6 +1750,7 @@ fn convert_gguf(
                     source_ggml_type: None,
                     algo: None,
                     awq_alpha: None,
+                    block: None,
                 };
                 (entry, bytes)
             } else {
@@ -1601,6 +1789,7 @@ fn convert_gguf(
                     source_ggml_type: None,
                     algo: None,
                     awq_alpha: None,
+                    block: None,
                 };
                 entry.length = data.len() as u64;
                 (entry, data)
@@ -1885,6 +2074,7 @@ fn kquant_passthrough_entry(
         source_ggml_type: Some(ggml_code),
         algo: None,
         awq_alpha: None,
+        block: None,
     };
     (entry, data)
 }
@@ -1960,6 +2150,21 @@ fn apply_generation_config(input: &std::path::Path, config: &mut base_arch::Arch
 }
 
 fn convert_hf(input: &std::path::Path, output: &std::path::Path, ctx: &QuantContext) -> Result<()> {
+    convert_hf_with(input, output, ctx, None)
+}
+
+/// A source-row permutation hook: `(source name, logical shape)` → the
+/// permutation the converter applies (see `HfMapper::row_permutation`).
+type RowPermFn<'a> = &'a dyn Fn(&str, &[u64]) -> Option<base_format::vendor::RowPermutation>;
+
+/// `convert_hf`, with the mapper's row-permutation hook replaced (tests
+/// drive the hook on synthetic checkpoints; no shipped mapper declares one).
+fn convert_hf_with(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    ctx: &QuantContext,
+    row_permutation: Option<RowPermFn<'_>>,
+) -> Result<()> {
     use base_arch::hf_mapper_for_model_type;
     use base_readers::hf::HfDir;
     let hf = HfDir::open(input)?;
@@ -2035,35 +2240,24 @@ fn convert_hf(input: &std::path::Path, output: &std::path::Path, ctx: &QuantCont
     let provider = HfTensorProvider { hf: &hf };
     let mmproj_cfg = mmproj_config_from_hf(&hf);
     let config_for_permute = config.clone();
-    // A modelopt NVFP4 checkpoint (hf_quant_config.json, quant_algo NVFP4)
-    // is a *quantized* source: its own quantization decisions are the
-    // bundle's (mirror policy). Quantized tensors are transplanted
-    // verbatim; tensors it keeps unquantized are carried losslessly.
-    let nvfp4_source = std::fs::read_to_string(input.join("hf_quant_config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v["quantization"]["quant_algo"].as_str() == Some("NVFP4"))
-        .unwrap_or(false);
-    if nvfp4_source {
-        eprintln!("  source:  NVFP4-quantized checkpoint (mirror policy: transplant + carry)");
-    }
-    if let Some([bo, bi]) = hf.fp8_block_size() {
-        eprintln!(
-            "  source:  block-FP8 checkpoint ({} e4m3 weights × [{bo}, {bi}] scales, \
-             dequantized to f32 before the target scheme)",
-            hf.fp8_weight_count()
-        );
+    // Vendor-quantized tensors (fp8 / nvfp4 / mxfp8) are recognised per
+    // tensor by the reader; `--store` alone decides how each is stored.
+    for f in base_readers::hf::VendorFormat::ALL {
+        let n = hf.vendor_count(f);
+        if n > 0 {
+            eprintln!(
+                "  source:  {n} {} tensor(s), stored {} (--store)",
+                f.name(),
+                ctx.store.store_word(f)
+            );
+        }
     }
     convert_generic(
         input,
         output,
         ctx,
         mapper.canonical_arch(),
-        if nvfp4_source {
-            "nvfp4_safetensors"
-        } else {
-            "hf_safetensors"
-        },
+        "hf_safetensors",
         config,
         &provider,
         hf.tensor_names().map(|s| s.to_string()).collect(),
@@ -2073,10 +2267,9 @@ fn convert_hf(input: &std::path::Path, output: &std::path::Path, ctx: &QuantCont
         &|n| mapper.rope_permute_heads(n, &config_for_permute),
         &|n| mapper.value_transform(n),
         mapper.shape_fastest_first(),
-        // An unquantized HF source has nothing to mirror — every tensor
-        // is the target scheme's business. A quantized NVFP4 source
-        // mirrors.
-        nvfp4_source,
+        // An HF source has nothing to mirror: its dense tensors are the
+        // target scheme's business and its vendor tensors `--store`'s.
+        false,
         &|n| mapper.row_rms_normalize(n, &config_for_permute),
         &|n, s, spec| {
             if spec {
@@ -2085,6 +2278,7 @@ fn convert_hf(input: &std::path::Path, output: &std::path::Path, ctx: &QuantCont
                 mapper.tensor_class(n, s)
             }
         },
+        row_permutation.unwrap_or(&|n, s| mapper.row_permutation(n, s)),
     )
 }
 
@@ -2316,6 +2510,7 @@ fn convert_whisper(
         calibration: None,
         sig: None,
         provenance: None,
+        activations: None,
     };
 
     let mut writer = BaseWriter::create(output, header).context("create writer")?;
@@ -2416,6 +2611,7 @@ fn convert_whisper(
                     source_ggml_type: None,
                     algo: None,
                     awq_alpha: None,
+                    block: None,
                 };
                 (entry, data)
             } else {
@@ -2448,6 +2644,7 @@ fn convert_whisper(
                     source_ggml_type: None,
                     algo: None,
                     awq_alpha: None,
+                    block: None,
                 };
                 (entry, bytes)
             };
@@ -2573,6 +2770,7 @@ fn convert_mlx(
                 mapper.tensor_class(n, s)
             }
         },
+        &|_, _| None,
     )?;
     if ctx.validate {
         validate_mlx_bundle(output, &mlx, &names, mapper.canonical_arch(), &|n| {
@@ -3141,12 +3339,18 @@ trait TensorProvider {
         false
     }
 
-    /// Hand back this tensor already in the bundle's `nvfp4` layout when
-    /// the source stores NVFP4 (packed e2m1 code bytes + e4m3 per-block-16
-    /// scale bytes, both copied verbatim — a transplant, never a
-    /// requantization). HF NVFP4 safetensors sources answer this; every
-    /// other provider takes the default `None`.
-    fn packed_nvfp4(&self, _name: &str) -> Result<Option<base_quant::Packed>> {
+    /// The vendor format (`STORE_CONTRACT.md` §1) of the checkpoint
+    /// tensor(s) behind this name, and every checkpoint tensor it consumes.
+    /// HF sources answer for their fp8 / nvfp4 / mxfp8 tensors; a wrapper
+    /// that derives a tensor from one (a split, a re-cut) reports it with
+    /// `derived` set; every other provider takes the default `None`.
+    fn vendor(&self, _name: &str) -> Option<VendorInfo> {
+        None
+    }
+    /// This tensor in its `.base` vendor layout — the source's codes and
+    /// scales, never decoded (`--store original`). None when the name is
+    /// not a vendor tensor, or is one the converter derives values from.
+    fn stored_payload(&self, _name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
         Ok(None)
     }
     /// The tensor's own f16/bf16 bytes when the source holds it plainly
@@ -3176,117 +3380,82 @@ fn hf_raw_rows<'a>(
 struct HfTensorProvider<'a> {
     hf: &'a base_readers::hf::HfDir,
 }
-impl<'a> HfTensorProvider<'a> {
-    /// The e4m3 block-scale sibling of an NVFP4-quantized `.weight`, when
-    /// the checkpoint stores one (modelopt convention: `<stem>.weight` U8
-    /// packed codes + `<stem>.weight_scale` F8_E4M3 per-block-16 scales).
-    fn nvfp4_scale_sibling(&self, name: &str) -> Option<String> {
-        use base_readers::safetensors::StDtype;
-        let stem = name.strip_suffix(".weight")?;
-        let info = self.hf.tensor_info(name)?;
-        if info.dtype != StDtype::U8 {
-            return None;
-        }
-        let scale = format!("{stem}.weight_scale");
-        self.hf.tensor_info(&scale)?;
-        Some(scale)
-    }
-}
 impl<'a> TensorProvider for HfTensorProvider<'a> {
     fn source_shape(&self, name: &str) -> Result<Vec<u64>> {
-        let info = self
-            .hf
-            .tensor_info(name)
-            .ok_or_else(|| anyhow::anyhow!("tensor {name} missing"))?;
-        let mut shape = info.shape.clone();
-        // NVFP4-quantized weights store two e2m1 codes per byte; report
-        // the logical (unpacked) shape like the MLX provider does.
-        if self.nvfp4_scale_sibling(name).is_some() {
-            if let Some(last) = shape.last_mut() {
-                *last *= 2;
-            }
-        }
-        Ok(shape)
+        // A vendor tensor's logical (decoded) shape: nvfp4 stores two e2m1
+        // codes per byte, like the MLX provider reports its unpacked shape.
+        self.hf
+            .logical_shape(name)
+            .ok_or_else(|| anyhow::anyhow!("tensor {name} missing"))
     }
     fn to_f32(&self, name: &str) -> Result<Vec<f32>> {
         self.hf.tensor_to_f32(name)
     }
-    fn source_is_quantized(&self, name: &str) -> bool {
-        self.nvfp4_scale_sibling(name).is_some()
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        let v = self.hf.vendor_tensor(name)?;
+        Some(VendorInfo {
+            format: v.format,
+            flavour: v.flavour,
+            sources: v.sources(),
+            derived: false,
+        })
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
-        let Some(scale_name) = self.nvfp4_scale_sibling(name) else {
-            return Ok(None);
-        };
-        let info = self
-            .hf
-            .tensor_info(name)
-            .expect("checked by sibling lookup");
-        let codes = self
-            .hf
-            .tensor_bytes(name)
-            .ok_or_else(|| anyhow::anyhow!("tensor bytes for {name} missing"))?;
-        let scales = self
-            .hf
-            .tensor_bytes(&scale_name)
-            .ok_or_else(|| anyhow::anyhow!("tensor bytes for {scale_name} missing"))?;
-        let total_values: u64 = info.shape.iter().product::<u64>() * 2;
-        if codes.len() as u64 * 2 != total_values {
-            bail!(
-                "{name}: {} packed bytes for {} logical values (expected 2 codes/byte)",
-                codes.len(),
-                total_values
-            );
-        }
-        if scales.len() as u64 * 16 != total_values {
-            bail!(
-                "{name}: {} e4m3 scale bytes for {} values (expected one per block of 16)",
-                scales.len(),
-                total_values
-            );
-        }
-        // The global f32 scale (`dequant = code × block_scale × scale_2`)
-        // and the calibrated activation scale (`input_scale`, needed for
-        // vLLM-recipe static activation quantization) ride as an f32 pair
-        // in the tensor's bias region so runtime kernels find them in the
-        // same slab as the codes and block scales. Both are *also* carried
-        // as their own f32 sidecar tensors for verification.
-        let stem = name
-            .strip_suffix(".weight")
-            .expect("checked by sibling lookup");
-        let scale2 = self
-            .hf
-            .tensor_bytes(&format!("{stem}.weight_scale_2"))
-            .ok_or_else(|| anyhow::anyhow!("{stem}.weight_scale_2 missing"))?;
-        if scale2.len() != 4 {
-            bail!(
-                "{stem}.weight_scale_2 is not a single f32 ({} bytes)",
-                scale2.len()
-            );
-        }
-        let in_scale = self
-            .hf
-            .tensor_bytes(&format!("{stem}.input_scale"))
-            .ok_or_else(|| anyhow::anyhow!("{stem}.input_scale missing"))?;
-        if in_scale.len() != 4 {
-            bail!(
-                "{stem}.input_scale is not a single f32 ({} bytes)",
-                in_scale.len()
-            );
-        }
-        let mut biases = scale2.to_vec();
-        biases.extend_from_slice(in_scale);
-        Ok(Some(base_quant::Packed {
-            packed_weights: codes.to_vec(),
-            scales: scales.to_vec(),
-            biases,
-            group_size: base_quant::nvfp4::GROUP_SIZE as u32,
-            scale_dtype: Some(base_format::ScaleDtype::E4m3),
-        }))
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
+        self.hf.stored_payload(name)
     }
     fn raw_rows(&self, name: &str) -> Option<base_awq::MemberData<'_>> {
+        if self.hf.vendor_tensor(name).is_some() {
+            return None;
+        }
         hf_raw_rows(self.hf, name)
     }
+}
+
+/// What a provider knows about a vendor-quantized source tensor.
+#[derive(Debug, Clone)]
+struct VendorInfo {
+    format: base_readers::hf::VendorFormat,
+    flavour: Option<base_readers::hf::Nvfp4Flavour>,
+    /// Every checkpoint tensor consumed (codes, scales, sidecars).
+    sources: Vec<String>,
+    /// The bundle tensor's values are computed from the vendor tensor (a
+    /// row / column split, a re-cut), so it cannot be stored `original`.
+    derived: bool,
+}
+
+impl VendorInfo {
+    fn derived(mut self) -> Self {
+        self.derived = true;
+        self
+    }
+}
+
+/// The vendor info of a tensor assembled from parts (an expert stack, row
+/// shards): the parts' common format and every part's sources, in order.
+/// A part that is not a vendor tensor, or of another format, makes the
+/// whole tensor `derived` (it is then not one stored format).
+fn combine_vendor(parts: impl Iterator<Item = Option<VendorInfo>>) -> Option<VendorInfo> {
+    let mut out: Option<VendorInfo> = None;
+    let mut mixed = false;
+    let mut any_plain = false;
+    for p in parts {
+        match (p, &mut out) {
+            (None, _) => any_plain = true,
+            (Some(v), None) => out = Some(v),
+            (Some(v), Some(o)) => {
+                if (v.format, v.flavour) != (o.format, o.flavour) {
+                    mixed = true;
+                }
+                o.derived |= v.derived;
+                o.sources.extend(v.sources);
+            }
+        }
+    }
+    let mut out = out?;
+    if mixed || any_plain {
+        out.derived = true;
+    }
+    Some(out)
 }
 
 struct MlxTensorProvider<'a> {
@@ -3565,10 +3734,19 @@ impl TensorProvider for NgramStackingProvider<'_> {
             None => self.inner.packed_base_q4(name, group_size),
         }
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        match self.stacks.get(name) {
+            // Row shards concatenated into one table: derived.
+            Some(parts) => {
+                combine_vendor(parts.iter().map(|p| self.inner.vendor(p))).map(VendorInfo::derived)
+            }
+            None => self.inner.vendor(name),
+        }
+    }
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
         match self.stacks.get(name) {
             Some(_) => Ok(None),
-            None => self.inner.packed_nvfp4(name),
+            None => self.inner.stored_payload(name),
         }
     }
     fn source_is_quantized(&self, name: &str) -> bool {
@@ -3693,33 +3871,32 @@ impl TensorProvider for StackingProvider<'_> {
             None => self.inner.packed_base_q4(name, group_size),
         }
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
-        // Unlike base_q4 above, an nvfp4 stack CAN be transplanted: the
-        // bundle's stacked layout is per-expert sections concatenated in
-        // expert order — codes `[E][out][in/2]`, then block scales
-        // `[E][out][in/16]`, then the per-expert f32 global scales `[E]`
-        // in the bias region.
-        let Some(parts) = self.stacks.get(name) else {
-            return self.inner.packed_nvfp4(name);
-        };
-        let mut codes: Vec<u8> = Vec::new();
-        let mut scales: Vec<u8> = Vec::new();
-        let mut biases: Vec<u8> = Vec::new();
-        for p in parts {
-            let Some(packed) = self.inner.packed_nvfp4(p)? else {
-                return Ok(None); // mixed stack — let the f32 path decide
-            };
-            codes.extend_from_slice(&packed.packed_weights);
-            scales.extend_from_slice(&packed.scales);
-            biases.extend_from_slice(&packed.biases);
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        match self.stacks.get(name) {
+            Some(parts) => combine_vendor(parts.iter().map(|p| self.inner.vendor(p))),
+            None => self.inner.vendor(name),
         }
-        Ok(Some(base_quant::Packed {
-            packed_weights: codes,
-            scales,
-            biases,
-            group_size: base_quant::nvfp4::GROUP_SIZE as u32,
-            scale_dtype: Some(base_format::ScaleDtype::E4m3),
-        }))
+    }
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
+        // A stack of per-expert vendor tensors CAN be transplanted: the
+        // bundle's stacked layout is region-wise, expert 0 first — every
+        // expert's codes, then every expert's scales, then (nvfp4) one pair
+        // per source tensor.
+        let Some(parts) = self.stacks.get(name) else {
+            return self.inner.stored_payload(name);
+        };
+        let mut payloads = Vec::with_capacity(parts.len());
+        for p in parts {
+            let Some(payload) = self.inner.stored_payload(p)? else {
+                return Ok(None); // a mixed stack: not one stored format
+            };
+            payloads.push(payload);
+        }
+        let rows = self.inner.source_shape(&parts[0])?;
+        let rows = rows[..rows.len().saturating_sub(1)].iter().product::<u64>() as usize;
+        base_format::vendor::StoredPayload::stack(payloads, rows)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))
     }
     fn source_is_quantized(&self, name: &str) -> bool {
         match self.stacks.get(name) {
@@ -3843,6 +4020,24 @@ impl<'a> SplittingProvider<'a> {
                     },
                 );
                 consumed.insert(n.clone());
+            } else if n == base_arch::inkling2::HF_UNEMBED {
+                // Inkling 2 Mini: the unembedding is padded to `vocab_size`
+                // rows; the head keeps the first `unpadded_vocab_size` (the
+                // mapper's config.vocab_size) — a row slice, recorded as such.
+                let shape = inner.source_shape(n)?;
+                let rows = shape.first().copied().unwrap_or(0);
+                let keep = config.vocab_size as u64;
+                if config.extra_config.contains_key("ink_embed_rows") && keep > 0 && keep < rows {
+                    splits.insert(
+                        base_arch::inkling2::HF_UNEMBED_HEAD.to_string(),
+                        SplitSpec {
+                            src: n.clone(),
+                            row_off: 0,
+                            row_cnt: keep,
+                        },
+                    );
+                    consumed.insert(n.clone());
+                }
             }
         }
 
@@ -3918,10 +4113,16 @@ impl TensorProvider for SplittingProvider<'_> {
             None => self.inner.packed_base_q4(name, group_size),
         }
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        match self.splits.get(name) {
+            Some(spec) => self.inner.vendor(&spec.src).map(VendorInfo::derived),
+            None => self.inner.vendor(name),
+        }
+    }
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
         match self.splits.get(name) {
             Some(_) => Ok(None),
-            None => self.inner.packed_nvfp4(name),
+            None => self.inner.stored_payload(name),
         }
     }
     fn source_is_quantized(&self, name: &str) -> bool {
@@ -4053,10 +4254,16 @@ impl TensorProvider for GlmKvbSplitProvider<'_> {
             None => self.inner.packed_base_q4(name, group_size),
         }
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        match self.splits.get(name) {
+            Some((src, _)) => self.inner.vendor(src).map(VendorInfo::derived),
+            None => self.inner.vendor(name),
+        }
+    }
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
         match self.splits.get(name) {
             Some(_) => Ok(None),
-            None => self.inner.packed_nvfp4(name),
+            None => self.inner.stored_payload(name),
         }
     }
     fn source_is_quantized(&self, name: &str) -> bool {
@@ -4229,10 +4436,16 @@ impl TensorProvider for FcSplitProvider<'_> {
             None => self.inner.packed_base_q4(name, group_size),
         }
     }
-    fn packed_nvfp4(&self, name: &str) -> Result<Option<base_quant::Packed>> {
+    fn vendor(&self, name: &str) -> Option<VendorInfo> {
+        match self.splits.get(name) {
+            Some((src, _, _)) => self.inner.vendor(src).map(VendorInfo::derived),
+            None => self.inner.vendor(name),
+        }
+    }
+    fn stored_payload(&self, name: &str) -> Result<Option<base_format::vendor::StoredPayload>> {
         match self.splits.get(name) {
             Some(_) => Ok(None),
-            None => self.inner.packed_nvfp4(name),
+            None => self.inner.stored_payload(name),
         }
     }
     fn source_is_quantized(&self, name: &str) -> bool {
@@ -4455,6 +4668,8 @@ fn convert_generic(
     // embedding routing, the expert packing and the `other`-stays-stored
     // rule key on it, never on the name.
     class_of: &dyn Fn(&str, &[u64], bool) -> base_arch::decl::TensorClass,
+    // The mapper's source-row permutation (`HfMapper::row_permutation`).
+    row_permutation: RowPermFn<'_>,
 ) -> Result<()> {
     use base_format::{
         AlignmentConfig, BaseReader, BaseWriter, ComputeRegion, Header, HeaderFlags, ModelConfig,
@@ -4468,16 +4683,15 @@ fn convert_generic(
     // as — leave those to the f32 path.
     let allow_q4_passthrough =
         ctx.q4_passthrough && ctx.profile.is_none() && target == TargetScheme::BaseQ4;
-    // NVFP4 sources (modelopt HF checkpoints) transplant the same way:
-    // packed e2m1 codes + e4m3 block scales copied verbatim.
-    let allow_nvfp4_passthrough = ctx.profile.is_none() && target == TargetScheme::Nvfp4;
-    // Mirror policy (quantized sources only): the checkpoint's own
+    // Mirror policy (quantized MLX sources only): the checkpoint's own
     // quantization decisions are the bundle's. Tensors it quantized are
     // transplanted (above); tensors it kept unquantized are carried
     // unquantized below, never requantized. Only meaningful alongside the
     // transplant — a profile / non-matching target already opted out of
-    // holding the source's exact weights.
-    let mirror = mirror_unquantized && (allow_q4_passthrough || allow_nvfp4_passthrough);
+    // holding the source's exact weights. Vendor-quantized HF tensors
+    // (fp8 / nvfp4 / mxfp8) are not mirrored: `--store` decides each one,
+    // and every other tensor follows the target.
+    let mirror = mirror_unquantized && allow_q4_passthrough;
     let quant_scheme = match target {
         TargetScheme::BaseQ2 => QuantScheme::BaseQ2,
         TargetScheme::BaseQ3 => QuantScheme::BaseQ3,
@@ -4791,6 +5005,7 @@ fn convert_generic(
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: ctx.activations.clone(),
         sig: None,
     };
 
@@ -4958,6 +5173,7 @@ fn convert_generic(
             && (canonical.starts_with("mtp.layers.") || canonical == "mtp.lm_head.weight");
         pb.set_message(canonical.clone());
         let src_shape = provider.source_shape(src_name)?;
+        let src_logical = src_shape.clone();
         // The reduction dim is the source's last (HF C-order [out, in]);
         // read it before any reordering of the reported shape.
         let in_features = src_shape.last().copied().map(|d| d as usize);
@@ -5043,6 +5259,19 @@ fn convert_generic(
         // `@32` embedding cell (`pack_for_target_rows` halves the group
         // size until it divides the row; a profile rule must say `@32`).
         if let Some(parts) = ngram.stacks.get(src_name) {
+            // vendor-quantized shards (an fp8 table): re-cut into one table, so `--store original` cannot
+            // transplant them; refused here rather than decoded by the table's own path below
+            if let Some(v) = provider
+                .vendor(src_name)
+                .filter(|v| ctx.store.stores_original(v.format))
+            {
+                return Err(store_refusal(format!(
+                    "{canonical} ({} source {}) cannot be stored original: the converter re-cuts its {} row shards into one table",
+                    v.format.name(),
+                    v.sources[0],
+                    parts.len()
+                )));
+            }
             let in_features = Some(shape[1] as usize);
             let want = match &ctx.profile {
                 Some(p) => p.resolve_or_err(canonical)?.dtype,
@@ -5151,6 +5380,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             eprintln!(
                 "  ngram    {canonical}  {:?} [{}] from {} shards ({:.1} GB)",
@@ -5179,6 +5409,131 @@ fn convert_generic(
                     ..Default::default()
                 },
             );
+            pb.inc(1);
+            continue;
+        }
+
+        // ── STORE: a vendor-quantized source tensor (fp8 / nvfp4 / mxfp8) ──
+        // `--store` decides: `original` transplants the checkpoint's codes
+        // and scales into the format's `.base` dtype here; `dense` decodes it
+        // exactly (`to_f32`) and it takes the path every f32 source takes.
+        let vinfo = provider.vendor(src_name);
+        let row_perm = row_permutation(src_name, &src_logical);
+        if let Some(v) = vinfo
+            .as_ref()
+            .filter(|v| ctx.store.stores_original(v.format))
+        {
+            let fmt = v.format.name();
+            let refuse = |why: String| {
+                store_refusal(format!(
+                    "{canonical} ({fmt} source {}) cannot be stored original: {why}",
+                    v.sources[0]
+                ))
+            };
+            if v.derived {
+                return Err(refuse(
+                    "the converter derives this tensor's values from it (a split, re-cut or mixed stack)"
+                        .into(),
+                ));
+            }
+            if shape_fastest_first || ndims < 2 {
+                return Err(refuse(format!(
+                    "bundle shape {shape:?} is not the source's row-major layout"
+                )));
+            }
+            if value_transform(canonical).is_some() || row_rms_normalize(canonical).is_some() {
+                return Err(refuse("the mapper transforms its values".into()));
+            }
+            if fold.row_scale.contains_key(canonical.as_str())
+                || fold.col_scale.contains_key(canonical.as_str())
+            {
+                return Err(refuse("an AWQ fold rescales it".into()));
+            }
+            let mut payload = provider
+                .stored_payload(src_name)
+                .with_context(|| format!("transplanting {src_name}"))?
+                .ok_or_else(|| refuse("the provider has no stored payload for it".into()))?;
+            let rows = src_logical[src_logical.len() - 2] as usize;
+            let mut transform: Option<&str> = None;
+            if let Some(n_heads) = rope_permute(canonical) {
+                let map = rope_row_map(rows, n_heads);
+                payload
+                    .permute_rows(&src_logical, &map)
+                    .map_err(|e| refuse(format!("rope row permutation: {e}")))?;
+            }
+            if let Some(rp) = row_perm {
+                let map = rp.map(rows).map_err(refuse)?;
+                payload
+                    .permute_rows(&src_logical, &map)
+                    .map_err(|e| refuse(format!("{}: {e}", rp.label())))?;
+                transform = Some(rp.label());
+            }
+            let class = class_of(canonical, &shape, is_spec);
+            let is_embedding = hot_placement(canonical, class);
+            let mut data = payload.codes;
+            let scale_off = data.len() as u64;
+            let scale_len = payload.scales.len() as u64;
+            data.extend_from_slice(&payload.scales);
+            let bias_off = data.len() as u64;
+            let bias_len = payload.biases.len() as u64;
+            data.extend_from_slice(&payload.biases);
+            let entry = base_format::TensorEntry {
+                name: canonical.clone(),
+                dtype: payload.dtype,
+                shape: shape.clone(),
+                offset: 0,
+                length: data.len() as u64,
+                scale_offset: (scale_len > 0).then_some(scale_off),
+                scale_length: (scale_len > 0).then_some(scale_len),
+                bias_offset: (bias_len > 0).then_some(bias_off),
+                bias_length: (bias_len > 0).then_some(bias_len),
+                awq_scale_offset: None,
+                awq_scale_length: None,
+                group_size: payload.group_size,
+                layout: None,
+                residency: Some(if is_embedding {
+                    base_format::ResidencyHint::Hot
+                } else {
+                    base_format::ResidencyHint::Warm
+                }),
+                compute_region: if is_embedding {
+                    ComputeRegion::Gpu
+                } else {
+                    ComputeRegion::Accelerator
+                },
+                scale_dtype: payload.scale_dtype,
+                symmetric: false,
+                flags: TensorFlags::empty(),
+                checksum_xxh64: None,
+                source_ggml_type: None,
+                algo: None,
+                awq_alpha: None,
+                block: payload.block,
+            };
+            if is_spec {
+                writer.add_speculator_tensor(TensorPayload { entry, data });
+            } else {
+                writer.add_tensor(TensorPayload { entry, data });
+            }
+            n_passthrough += 1;
+            let mut rec = base_format::TensorProvenance {
+                src: v.sources.clone(),
+                transplanted: true,
+                transform: transform.map(str::to_string),
+                permuted: rope_permute(canonical).is_some(),
+                rope_heads: rope_permute(canonical),
+                source_format: Some(fmt.to_string()),
+                flavour: v.flavour.map(|f| f.name().to_string()),
+                store: Some("original".to_string()),
+                ..Default::default()
+            };
+            if let Some(parts) = stacking.stacks.get(src_name) {
+                rec.stack = Some(base_format::StackRef {
+                    pattern: src_name.replace(".experts.", ".experts.{e}."),
+                    count: parts.len() as u32,
+                });
+            }
+            prov_tensors.insert(canonical.clone(), rec);
             pb.inc(1);
             continue;
         }
@@ -5243,22 +5598,17 @@ fn convert_generic(
         // reach the quantized branches at all, and for any tensor whose
         // rows get permuted on the way through (the permutation is
         // defined on values, not on packed groups).
-        let passthrough = if (allow_q4_passthrough || allow_nvfp4_passthrough)
+        let passthrough = if allow_q4_passthrough
             && !is_ssm_sensitive
             && !is_norm_like
             && !is_sidecar
             && !force_f16
             && rope_permute(canonical).is_none()
+            && row_perm.is_none()
         {
-            if allow_nvfp4_passthrough {
-                provider
-                    .packed_nvfp4(src_name)
-                    .with_context(|| format!("transplanting {src_name}"))?
-            } else {
-                provider
-                    .packed_base_q4(src_name, base_quant::base_q4::GROUP_SIZE as u32)
-                    .with_context(|| format!("transplanting {src_name}"))?
-            }
+            provider
+                .packed_base_q4(src_name, base_quant::base_q4::GROUP_SIZE as u32)
+                .with_context(|| format!("transplanting {src_name}"))?
         } else {
             None
         };
@@ -5272,11 +5622,13 @@ fn convert_generic(
             && shape.len() >= 2
             && passthrough.is_none()
             && profile_rule_is_catch_all(ctx.profile.as_ref(), canonical);
-        let transplant_dtype = if allow_nvfp4_passthrough {
-            TensorDtype::Nvfp4
-        } else {
-            TensorDtype::BaseQ4
-        };
+        let transplant_dtype = TensorDtype::BaseQ4;
+        // `--store dense` of a vendor tensor under the lossless carry
+        // (`--target bf16`, no profile): STORE_CONTRACT §2 — f16 when every
+        // decoded value is f16-exact, else f32 (no bf16 middle step; the
+        // runtime narrows the f32 to f16 at load).
+        let dense_vendor_carry =
+            vinfo.is_some() && matches!(target, TargetScheme::Bf16) && ctx.profile.is_none();
 
         // Reading to f32 is the expensive step (and for a 30B model, the
         // memory-hungry one) — skip it entirely when transplanting.
@@ -5287,6 +5639,15 @@ fn convert_generic(
                 .to_f32(src_name)
                 .with_context(|| format!("reading {src_name}"))?
         };
+        // The mapper's source-row permutation, on the values.
+        if let (Some(rp), false) = (row_perm, f32s.is_empty()) {
+            let rows = src_logical[src_logical.len().saturating_sub(2)] as usize;
+            let map = rp
+                .map(rows)
+                .map_err(|e| anyhow::anyhow!("{src_name}: {e}"))?;
+            f32s = base_format::vendor::permute_rows_f32(&f32s, &src_logical, &map)
+                .map_err(|e| anyhow::anyhow!("{src_name}: {}: {e}", rp.label()))?;
+        }
 
         // Transforms main's provenance record cannot re-derive from the
         // canonical name alone (value_transform labels are derived there).
@@ -5399,6 +5760,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             let data: Vec<u8> = f32s_for().iter().flat_map(|f| f.to_le_bytes()).collect();
             entry.length = data.len() as u64;
@@ -5461,6 +5823,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             (entry, bytes)
         } else if src_unquantized || other_as_stored {
@@ -5530,6 +5893,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             (entry, bytes)
         } else if is_embedding {
@@ -5542,6 +5906,7 @@ fn convert_generic(
                 None if ctx.profile.is_some() => {
                     ctx.pack_tensor(canonical, f32s_for(), in_features)?
                 }
+                None if dense_vendor_carry => pack_carry_f16_or_f32(f32s_for()),
                 None => pack_for_target_rows(f32s_for(), target, in_features, canonical)?,
             };
             let mut data = Vec::with_capacity(
@@ -5595,6 +5960,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             entry.length = data.len() as u64;
             (entry, data)
@@ -5607,6 +5973,7 @@ fn convert_generic(
                 None if ctx.profile.is_some() => {
                     ctx.pack_tensor(canonical, f32s_for(), in_features)?
                 }
+                None if dense_vendor_carry => pack_carry_f16_or_f32(f32s_for()),
                 None => pack_for_target_rows(f32s_for(), target, in_features, canonical)?,
             };
             let mut data = Vec::with_capacity(
@@ -5661,6 +6028,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             entry.length = data.len() as u64;
             (entry, data)
@@ -5696,8 +6064,14 @@ fn convert_generic(
             carried: src_unquantized || other_as_stored,
             transform: value_transform(canonical)
                 .map(|vt| vt_label(vt).to_string())
-                .or(prov_transform.map(str::to_string)),
+                .or(prov_transform.map(str::to_string))
+                .or(row_perm.map(|rp| rp.label().to_string())),
             permuted: ndims >= 2 && rope_permute(canonical).is_some(),
+            rope_heads: if ndims >= 2 {
+                rope_permute(canonical)
+            } else {
+                None
+            },
             ..Default::default()
         };
         if ndims == 1 {
@@ -5723,6 +6097,14 @@ fn convert_generic(
             });
         } else {
             rec.src = vec![src_name.clone()];
+        }
+        // A decoded vendor tensor (`--store dense`): its format, and every
+        // checkpoint tensor consumed (codes, scales, sidecars).
+        if let Some(v) = &vinfo {
+            rec.source_format = Some(v.format.name().to_string());
+            rec.flavour = v.flavour.map(|f| f.name().to_string());
+            rec.store = Some("dense".to_string());
+            rec.src = v.sources.clone();
         }
         prov_tensors.insert(canonical.clone(), rec);
         pb.inc(1);
@@ -5763,6 +6145,7 @@ fn convert_generic(
             source_ggml_type: None,
             algo: None,
             awq_alpha: None,
+            block: None,
         };
         writer.add_speculator_tensor(TensorPayload { entry, data });
         eprintln!(
@@ -5796,8 +6179,8 @@ fn convert_generic(
     }
     if n_passthrough > 0 || n_carried > 0 {
         eprintln!(
-            "  quantized {} tensors ({} transplanted from the source's identical \
-             base_q4 scheme — no requantization; {} carried unquantized per the \
+            "  quantized {} tensors ({} transplanted from the source's own packed \
+             bytes — no requantization; {} carried unquantized per the \
              source's own storage)",
             mapped.len(),
             n_passthrough,
@@ -5900,6 +6283,7 @@ fn convert_generic(
                 source_ggml_type: None,
                 algo: None,
                 awq_alpha: None,
+                block: None,
             };
             (entry, bytes)
         } else {
@@ -5972,6 +6356,7 @@ fn convert_generic(
                         source_ggml_type: None,
                         algo: None,
                         awq_alpha: None,
+                        block: None,
                     };
                     entry.length = data.len() as u64;
                     (entry, data)
@@ -6008,6 +6393,7 @@ fn convert_generic(
                         source_ggml_type: None,
                         algo: None,
                         awq_alpha: None,
+                        block: None,
                     };
                     (entry, bytes)
                 }
@@ -6526,6 +6912,12 @@ fn to_canonical_name(name: &str, arch: &str) -> Option<Canonical> {
     // assumes. Handle them inline; the rename targets are the same
     // canonical names the GGUF nomic-bert mapper emits, so the runtime
     // path is identical regardless of source format.
+    // Inkling 2 Mini: the text tower lives under `model.llm.*` with its own
+    // naming (wq_du, attn_res.*, controllers.*); its mapper renames it.
+    // (`model.visual.*` already went to the mmproj section above.)
+    if arch == base_arch::inkling2::CANONICAL_ARCH {
+        return base_arch::inkling2::hf_rename(name).map(Canonical::Main);
+    }
     if arch == "nomic-bert" {
         return nomic_bert_hf_rename(name).map(Canonical::Main);
     }
@@ -6938,6 +7330,7 @@ fn convert_synthetic_with_ctx(output: &std::path::Path, ctx: &QuantContext) -> R
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: None,
         sig: None,
     };
 
@@ -7007,6 +7400,7 @@ fn convert_synthetic_with_ctx(output: &std::path::Path, ctx: &QuantContext) -> R
             source_ggml_type: None,
             algo: None,
             awq_alpha: None,
+            block: None,
         };
         entry.length = data.len() as u64;
         writer.add_tensor(TensorPayload { entry, data });
@@ -7213,6 +7607,7 @@ fn convert_synthetic(output: &std::path::Path, target: TargetScheme) -> Result<(
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: None,
         sig: None,
     };
 
@@ -7352,6 +7747,7 @@ fn tensor_entry(
         source_ggml_type: None,
         algo: None,
         awq_alpha: None,
+        block: None,
     }
 }
 
@@ -7635,6 +8031,46 @@ mod pack_carry_shards_memory {
     }
 }
 
+/// The dense carry of a decoded vendor tensor (STORE_CONTRACT §2): f16
+/// when every value is f16-exact, else f32.
+fn pack_carry_f16_or_f32(weights: &[f32]) -> (base_quant::Packed, base_format::TensorDtype) {
+    use base_format::TensorDtype;
+    let (bytes, dtype) = if f16_lossless(weights) {
+        (
+            weights
+                .iter()
+                .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+                .collect::<Vec<u8>>(),
+            TensorDtype::F16,
+        )
+    } else {
+        (
+            weights.iter().flat_map(|f| f.to_le_bytes()).collect(),
+            TensorDtype::F32,
+        )
+    };
+    (
+        base_quant::Packed {
+            packed_weights: bytes,
+            scales: vec![],
+            biases: vec![],
+            group_size: 0,
+            scale_dtype: None,
+        },
+        dtype,
+    )
+}
+
+/// The row map of `rope_permute_rows` (output row r takes input row
+/// map[r]), for permuting whole rows of a stored vendor payload.
+fn rope_row_map(rows: usize, n_heads: u32) -> Vec<usize> {
+    let idx: Vec<f32> = (0..rows).map(|r| r as f32).collect();
+    rope_permute_rows(&idx, rows, 1, n_heads)
+        .into_iter()
+        .map(|v| v as usize)
+        .collect()
+}
+
 /// Profile-driven per-tensor quant context.
 ///
 /// Holds the loaded profile + optional AWQ sidecar; produces
@@ -7739,6 +8175,10 @@ struct QuantContext {
     /// `basert overlay`: convert only the tensors this plan keeps, gptq
     /// entries from their codes file (see `overlay.rs`).
     overlay: Option<overlay::OverlayPlan>,
+    /// `--store`: which vendor formats are transplanted (the rest decode).
+    store: StorePolicy,
+    /// `--activations`: the header's `activations`.
+    activations: Option<serde_json::Value>,
 }
 
 impl QuantContext {
@@ -7807,6 +8247,8 @@ impl QuantContext {
             validate: args.validate,
             direct_write: args.direct_write,
             imatrix: args.imatrix,
+            store: StorePolicy::parse(&args.store)?,
+            activations: parse_activations(args.activations.as_deref())?,
         })
     }
 
@@ -7871,6 +8313,13 @@ impl QuantContext {
             }
             TensorDtype::Mxfp4 => Ok((base_quant::mxfp4::pack(weights), TensorDtype::Mxfp4)),
             TensorDtype::Nvfp4 => Ok((base_quant::nvfp4::pack(weights), TensorDtype::Nvfp4)),
+            // The vendor fp8 formats are stored only as shipped (`--store
+            // original`); the converter has no packer that would make them.
+            TensorDtype::Mxfp8 | TensorDtype::Fp8E4m3 => bail!(
+                "{name}: profile dtype {:?} is a vendor format, stored only as shipped \
+                 (`--store original`), never packed from f32",
+                resolved.dtype
+            ),
             dtype @ (TensorDtype::BaseQ2
             | TensorDtype::BaseQ3
             | TensorDtype::BaseQ4
@@ -8971,6 +9420,8 @@ fn cmd_awq_search(args: AwqSearchArgs) -> Result<()> {
         awq_shape_skipped: std::sync::atomic::AtomicUsize::new(0),
         awq_skip_fingerprint: false,
         overlay: None,
+        store: StorePolicy::default(),
+        activations: None,
     };
     let report = with_hf_mapped(&args.input, |src, provider, mapped, _sections| {
         let fp = hf_inventory_fingerprint(&src.hf);
@@ -9085,6 +9536,15 @@ fn cmd_inventory(args: InventoryArgs) -> Result<()> {
                 "source": s, "canonical": c, "shape": shape, "dtype": dtype_of(s),
                 "class": class.as_str(), "section": "main",
             });
+            // A vendor-quantized source: its format and every checkpoint
+            // tensor it consumes (a stack's experts included).
+            if let Some(v) = provider.vendor(s) {
+                t["source_format"] = serde_json::json!(v.format.name());
+                if let Some(f) = v.flavour {
+                    t["flavour"] = serde_json::json!(f.name());
+                }
+                t["sources"] = serde_json::json!(v.sources);
+            }
             if let Some(ext) = mapper.dispatch_extension(c, &shape) {
                 // §4.8: a request is for an `other` tensor and names a quantizable class
                 if class != base_arch::decl::TensorClass::Other {
@@ -10857,6 +11317,8 @@ mod moe_fold_tests {
             awq_shape_skipped: std::sync::atomic::AtomicUsize::new(0),
             awq_skip_fingerprint: false,
             overlay: None,
+            store: StorePolicy::default(),
+            activations: None,
         }
     }
 

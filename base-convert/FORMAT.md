@@ -498,7 +498,7 @@ ed25519 catches that because the attacker lacks the signing key.
   "tensors": [
     {
       "name": "model.layers.0.self_attn.qkv_proj.weight",  // q/k/v fused at convert-time
-      "dtype": "base_q4",          // base_q2 … base_q8 | bf16 | f16 | f32 | mxfp4 | nvfp4
+      "dtype": "base_q4",          // base_q2 … base_q8 | bf16 | f16 | f32 | mxfp4 | nvfp4 | mxfp8 | fp8_e4m3
       "shape": [2560, 2048],       // [fused_out, in]
       "offset": 0,                 // byte offset within weights_blob
       "length": 655360,            // byte length of packed data
@@ -509,6 +509,7 @@ ed25519 catches that because the attacker lacks the signing key.
       "awq_scale_offset": 665600,  // optional: per-in-channel AWQ scales
       "awq_scale_length": 4096,
       "group_size": 64,            // quant group size; absent for bf16/f16
+      "block": [128, 128],         // fp8_e4m3 only: the [bo, bi] scale block
       "layout": "tile_8x8_mlx",    // kernel-native layout; rowmajor if absent
       "residency": "warm"          // hot | warm | cold; absent means "warm"
     }
@@ -529,6 +530,13 @@ ed25519 catches that because the attacker lacks the signing key.
     "per_layer_alpha": {           // retained for transcoding
       "model.layers.0.self_attn.q_proj": [...]
     }
+  },
+  "activations": null,             // optional: declared activation quantization
+                                   // (convert --activations); null / absent = none
+  "provenance": {                  // optional: where every tensor came from
+    "tensors": {"<name>": {"src": [...], "source_format": "nvfp4", "flavour": "stacked",
+                           "store": "original", "transplanted": true,
+                           "transform": "interleave_rows", ...}}
   },
   "sig": {                         // optional: ed25519 signature
     "alg": "ed25519",
@@ -565,6 +573,39 @@ is authoritative for the tensor; kernels dispatch on `(scheme, group_size)`.
 - **`bf16` / `f16` / `f32`**: raw, no scale region. `scale_offset` absent.
 - **`mxfp4`** (OCP MX FP4 E2M1 + E8M0 shared scale, group_size=32): `[packed_fp4s: group_size/2 bytes][scale: u8 (E8M0)]`.
 - **`nvfp4`** (NVIDIA FP4 E2M1 + E4M3 shared scale, group_size=16): `[packed_fp4s: group_size/2 bytes][scale: u8 (E4M3)]`.
+- **Vendor formats** (`convert --store original`, STORE_CONTRACT.md §3):
+  a checkpoint's vendor-quantized tensor stored as shipped, its scales
+  inside the entry (no separate scale tensors). Shape `[N, K]`, or an expert
+  stack `[E, N, K]` laid out region-wise: every expert's codes (expert 0
+  first) at offset 0, then every expert's scales at `scale_offset`, then
+  (nvfp4) every pair at `bias_offset`.
+  - **`nvfp4`**: e2m1 codes, 2 per byte, low nibble = even element (bit 3
+    = sign) | e4m3 scales, one per 16 along K (`group_size` 16,
+    `scale_dtype` e4m3) | f32 pairs `[global, input_scale]`, one per
+    source tensor (ModelOpt: `weight_scale_2`, `input_scale` or 1.0) or per
+    expert (stacked: `f32(amax[e]) / f32(denominator)`, 1.0); the pairs
+    split the rows evenly, none = global 1. Value `(e2m1 * e4m3) * global`.
+    The input scale is applied only when the header's `activations` is set.
+  - **`mxfp8`**: e4m3 codes, 1 byte each | ue8m0 scales, one per (row, 32
+    columns), `ceil(K/32)` per row (`group_size` 32, `scale_dtype` e8m0) |
+    no bias region. Value `e4m3 * 2^(s - 127)`.
+  - **`fp8_e4m3`**: e4m3 codes, 1 byte each | f32 scales over the entry's
+    `block` = `[bo, bi]` grid of the tensor viewed as `[R, K]` (R = every
+    leading axis folded into rows), row-major `ceil(R/bo) x ceil(K/bi)`;
+    a per-tensor scale is one value with `block = [R, K]` | no bias region.
+    Value `e4m3 * scale[r / bo][c / bi]`.
+
+  The runtime never decodes them: an `original` entry stays RESIDENT AS
+  STORED (its codes | scales | pairs uploaded like any packed slab), read
+  only by a kernel that knows the format — a backend's own (CUDA nvfp4) or a
+  model kernel, which gets the payload from `get_tensor` / `tensor_raw_ptr`
+  and the regions from `vendor_layout::vendor_regions`
+  (`src/weight/base_vendor_layout.h`). A shared helper (dense GEMV / GEMM,
+  expert GEMM, embedding lookup, fusion) without a kernel for the dtype
+  refuses it at dispatch, naming the tensor. Converting with
+  `--store dense` decodes them in the converter instead. `baseRT_quant_caps`
+  lists the dtypes the loader loads (`loadable`). None has an embedding
+  lookup. Reference decoders: `base_format::vendor` (Rust).
 - **`passthrough_gguf`**: the source GGUF tensor bytes wrapped unchanged.
   `layout` MUST be `gguf_super`. Escape hatch; requires the matching
   GGUF-scheme kernels to remain available at runtime. Not a default.

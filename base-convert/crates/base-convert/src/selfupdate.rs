@@ -5137,10 +5137,17 @@ mod tests {
         (at, released)
     }
 
+    /// Held for the whole of a test that sets the Ctrl-C flag, its checks
+    /// after the interrupted work included: the flag is process-wide, so a
+    /// test that let go of it before its last `interrupted()` could read the
+    /// next test's Ctrl-C.
+    fn ctrl_c_test() -> std::sync::MutexGuard<'static, ()> {
+        CTRL_C.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// `work` with a Ctrl-C 200 ms in, as an automatic update catches it:
-    /// what it returned, and how long it took.
+    /// what it returned, and how long it took. The caller holds ctrl_c_test.
     fn ctrl_c_during<T>(work: impl FnOnce() -> Result<T>) -> (Result<T>, Duration) {
-        let _one = CTRL_C.lock().unwrap_or_else(|e| e.into_inner());
         let _catch = CatchInterrupt::new();
         let started = Instant::now();
         let stop = std::thread::spawn(|| {
@@ -5155,6 +5162,7 @@ mod tests {
 
     #[test]
     fn a_ctrl_c_stops_a_download_the_server_stalls_after_its_first_byte() {
+        let _one = ctrl_c_test();
         let (url, released) = stalling_server(true);
         let tmp = TempDir::new().unwrap();
         let dest = tmp.path().join("superfluid.tar.gz");
@@ -5173,6 +5181,7 @@ mod tests {
 
     #[test]
     fn a_ctrl_c_stops_a_download_and_a_listing_the_server_never_answers() {
+        let _one = ctrl_c_test();
         let (url, released) = stalling_server(false);
         let tmp = TempDir::new().unwrap();
         let dest = tmp.path().join("superfluid.tar.gz.sha256");
@@ -5191,7 +5200,7 @@ mod tests {
 
     #[test]
     fn a_ctrl_c_stops_the_look_and_not_the_command_after_the_update() {
-        let _one = CTRL_C.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ctrl_c_test();
         fn slow() -> Result<u32> {
             std::thread::sleep(Duration::from_secs(30));
             Ok(1)

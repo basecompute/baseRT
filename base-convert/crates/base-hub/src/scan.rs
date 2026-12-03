@@ -90,6 +90,12 @@ pub struct ScanReport {
     pub reused: usize,
     /// Repositories that contained no `.base` file at all.
     pub empty_repos: Vec<String>,
+    /// Bundles named by size (`repo/Foo-Medium.base`), with no row: a release
+    /// in sizes resolves from the Hub's listing (`basert pull <repo>` takes
+    /// its Medium, `<repo>:<size>` another), so they are listed here rather
+    /// than derived into rows. A row kept by hand for one of them is carried
+    /// over like any other while its sha256 holds.
+    pub sized: Vec<String>,
 }
 
 impl ScanReport {
@@ -175,6 +181,25 @@ pub(crate) fn parse_next_link(link: &str) -> Option<String> {
         let end = part[start..].find('>')? + start;
         Some(part[start..end].to_string())
     })
+}
+
+/// The sizes a release names its `.base` files by instead of a quant (the
+/// BaseQuant repos' `-XS`/`-Small`/`-Medium`/`-Large`/`-XL`), smallest
+/// first: what `basert pull` and the scan both read a size from.
+pub const SIZE_NAMES: [&str; 5] = ["xs", "small", "medium", "large", "xl"];
+
+/// The size `name` spells, case aside (`Medium` -> `medium`).
+pub fn size_name(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    SIZE_NAMES.iter().copied().find(|s| *s == n)
+}
+
+/// The size a `.base` is named by (`dir/Foo-Medium.base` -> `medium`): the
+/// segment of its stem after the last `-` / `_`, if that is a size.
+pub fn size_tag(file: &str) -> Option<&'static str> {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let stem = base.strip_suffix(".base").unwrap_or(base);
+    size_name(stem.rsplit(['-', '_']).next().unwrap_or(stem))
 }
 
 /// The file already occupying `candidate`'s catalog identity, if any.
@@ -570,6 +595,14 @@ pub fn scan_org(
                 }
                 report.entries.push(row);
                 report.reused += 1;
+                continue;
+            }
+            // A size's quant is not in its header (its profile and scheme
+            // say q4 for an XS and an XL alike), so its sizes cannot be told
+            // apart as catalog identities; nor do they need to be: the pull
+            // resolves a release in sizes from the listing.
+            if size_tag(&f.path).is_some() {
+                report.sized.push(format!("{repo}/{}", f.path));
                 continue;
             }
             let header = match read_header_via(
@@ -1301,5 +1334,114 @@ mod tests {
         assert_eq!(r.empty_repos, vec!["basecompute/docs".to_string()]);
         assert!(r.entries.is_empty());
         assert!(r.skipped.is_empty());
+    }
+
+    /// A release in sizes (the BaseQuant repos) is listed, not derived into
+    /// rows: its sizes all read q4 in their headers, so they would claim one
+    /// catalog identity, and the pull resolves them from the listing anyway.
+    /// No header of a size-named file is read (its bytes here are not one);
+    /// a quant-named file beside them still becomes a row, Metal-only when
+    /// its weights are; a row kept by hand for a size is carried over.
+    #[test]
+    fn a_release_in_sizes_is_listed_not_derived_into_rows() {
+        use crate::gen::tests::{header_with, IQ4_XS, Q4};
+        let json = |tensors| serde_json::to_string(&header_with(tensors, None)).unwrap();
+        let f = BytesFetcher {
+            files: vec![
+                (
+                    "m-XS.base".into(),
+                    b"not a header".to_vec(),
+                    Some("xs".into()),
+                ),
+                (
+                    "m-Medium.base".into(),
+                    b"not a header".to_vec(),
+                    Some("med".into()),
+                ),
+                (
+                    "sub/m-xl.base".into(),
+                    b"not a header".to_vec(),
+                    Some("xl".into()),
+                ),
+                (
+                    "m-Small.base".into(),
+                    b"kept by hand".to_vec(),
+                    Some("small".into()),
+                ),
+                ("m-Q4.base".into(), base_bytes(&json(Q4)), Some("q4".into())),
+                (
+                    "m-K4.base".into(),
+                    base_bytes(&json(IQ4_XS)),
+                    Some("k4".into()),
+                ),
+            ],
+        };
+        let kept = CatalogEntry {
+            id: "basecompute/m".into(),
+            hf_repo: "basecompute/m".into(),
+            file: "m-Small.base".into(),
+            revision: "main".into(),
+            source_repo: None,
+            arch: Some("qwen35".into()),
+            quant: "metal-small".into(),
+            size: Some(12),
+            sha256: Some("small".into()),
+            parts_sha256: None,
+            backend: Some("metal".into()),
+            speculator: None,
+            speculator_version: None,
+            speculator_for: None,
+            speculator_rank: None,
+            speculator_auto: None,
+        };
+        let known = Catalog {
+            schema: 1,
+            updated: String::new(),
+            models: vec![kept],
+        };
+        let r = scan_org(
+            &f,
+            &f,
+            "basecompute",
+            &["basecompute/m".to_string()],
+            &known,
+        )
+        .unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert_eq!(
+            r.sized,
+            [
+                "basecompute/m/m-Medium.base",
+                "basecompute/m/m-XS.base",
+                "basecompute/m/sub/m-xl.base"
+            ]
+        );
+        let rows: Vec<_> = r
+            .entries
+            .iter()
+            .map(|e| (e.file.as_str(), e.quant.as_str(), e.backend.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("m-Q4.base", "default-baseq4", None),
+                ("m-K4.base", "metal-baseq4", Some("metal")),
+                ("m-Small.base", "metal-small", Some("metal")),
+            ]
+        );
+        assert_eq!(r.reused, 1);
+    }
+
+    #[test]
+    fn size_tag_reads_the_last_segment_of_the_stem() {
+        assert_eq!(
+            size_tag("Qwen3.8-27B-BaseQuant-V1-Medium.base"),
+            Some("medium")
+        );
+        assert_eq!(size_tag("dir/m_XL.base"), Some("xl"));
+        assert_eq!(size_tag("m-xs.base"), Some("xs"));
+        assert_eq!(size_tag("m-Q4.base"), None);
+        assert_eq!(size_tag("Medium-m.base"), None);
+        assert_eq!(size_name("LARGE"), Some("large"));
     }
 }

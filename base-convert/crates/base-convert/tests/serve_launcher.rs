@@ -786,6 +786,7 @@ fn headless_bundle(path: &Path, arch: &str) {
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: None,
         sig: None,
     };
     let json = h.to_canonical_json().unwrap();

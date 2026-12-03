@@ -657,6 +657,27 @@ mod tests {
     }
 
     #[test]
+    fn bundled_catalog_pairs_inkling_2_mini_with_its_dflash2_drafter() {
+        // `basert serve basecompute/Inkling-2-Mini` (default `--speculate
+        // auto`) pulls and drafts with this row; the target is Metal-only.
+        let reg = CatalogRegistry::bundled().unwrap();
+        let drafter = reg
+            .auto_drafter("basecompute/Inkling-2-Mini")
+            .expect("an auto drafter");
+        assert_eq!(drafter.id, "basecompute/Inkling-2-Mini-DFlash2");
+        assert_eq!(drafter.file, "Inkling-2-Mini-DFlash2-F16.base");
+        assert_eq!(drafter.speculator.as_deref(), Some("dflash"));
+        let target = reg
+            .catalog
+            .models
+            .iter()
+            .find(|e| e.id == "basecompute/Inkling-2-Mini")
+            .expect("the target row");
+        assert_eq!(target.backend.as_deref(), Some("metal"));
+        assert_eq!(target.arch.as_deref(), Some("inkling2_loop"));
+    }
+
+    #[test]
     fn resolve_prefers_catalog_then_hf() {
         let tmp = tempfile::tempdir().unwrap();
         let reg = MergedRegistry::new(tmp.path(), catalog_with_one());

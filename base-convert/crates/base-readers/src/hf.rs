@@ -16,15 +16,30 @@
 //! This reader opens all shards mmap-style and presents a unified
 //! tensor listing. Safetensors from HF is mostly unquantized
 //! (F32/F16/BF16); MLX-quantized safetensors go through the `mlx`
-//! module instead. The one quantized HF layout read here is block FP8
-//! (DeepSeek-V3 / GLM-5.3 style: `quantization_config.quant_method =
-//! "fp8"`, e4m3 `<stem>.weight` + f32 `<stem>.weight_scale_inv`, one
-//! scale per `weight_block_size` tile): `tensor_to_f32` dequantizes the
-//! weight × its block scale, and the scale tensors are hidden from
-//! `tensor_names` so the converter sees a plain unquantized checkpoint.
+//! module instead. The vendor-quantized HF layouts are recognised per
+//! tensor at open (`STORE_CONTRACT.md` §1) and presented as ONE logical
+//! tensor under the codes' name, its scale / sidecar tensors hidden from
+//! `tensor_names`:
+//!
+//! - `fp8`: e4m3 `<s>.weight` with an f32 `<s>.weight_scale_inv` block
+//!   grid (`quantization_config.weight_block_size`, DeepSeek-V3 / GLM-5.3)
+//!   or a one-value `<s>.weight_scale` (per tensor);
+//! - `nvfp4`, flavour `modelopt`: U8 `<s>.weight` codes + F8_E4M3
+//!   `<s>.weight_scale` + `<s>.weight_scale_2` (+ optional `input_scale`);
+//! - `nvfp4`, flavour `stacked` (Inkling 2): U8 `<p>` + `<p>_scale` +
+//!   `<p>_amax` + `<p>_outer_scale_denominator`;
+//! - `mxfp8`: F8_E4M3 `<p>` + U8 ue8m0 `<p>_scale` per (row, 32 columns).
+//!
+//! `tensor_to_f32` decodes each exactly (the flavour's own order, in f32);
+//! `stored_payload` hands back the source's bytes in the `.base` layout of
+//! the format (`base_format::vendor`) for `--store original`. Which one the
+//! converter uses is its `--store` policy's business, never this reader's.
 
 use crate::safetensors::{SafetensorsFile, StDtype, StTensorInfo};
 use anyhow::{bail, Context, Result};
+pub use base_format::vendor::e4m3fn_to_f32;
+use base_format::vendor::StoredPayload;
+use base_format::{ScaleDtype, TensorDtype};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,13 +60,105 @@ pub struct HfDir {
     shards: Vec<SafetensorsFile>,
     /// name → (shard_idx, tensor_idx)
     lookup: BTreeMap<String, (usize, usize)>,
-    /// Block-FP8 checkpoints: e4m3 weight name → its `weight_scale_inv`.
-    fp8_scales: BTreeMap<String, String>,
-    /// The paired scale tensors, hidden from `tensor_names`.
-    fp8_scale_names: BTreeSet<String>,
-    /// `quantization_config.weight_block_size` ([rows, cols]) of a
-    /// block-FP8 checkpoint.
-    fp8_block: Option<[u64; 2]>,
+    /// Vendor-quantized tensors, by the codes tensor's name.
+    vendor: BTreeMap<String, VendorTensor>,
+    /// Their scale / sidecar tensors, hidden from `tensor_names`.
+    vendor_parts: BTreeSet<String>,
+}
+
+/// A checkpoint's vendor quantization format (`STORE_CONTRACT.md` §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VendorFormat {
+    Fp8,
+    Nvfp4,
+    Mxfp8,
+}
+
+impl VendorFormat {
+    pub const ALL: [VendorFormat; 3] =
+        [VendorFormat::Fp8, VendorFormat::Nvfp4, VendorFormat::Mxfp8];
+
+    /// Canonical name: `fp8` | `nvfp4` | `mxfp8`.
+    pub fn name(self) -> &'static str {
+        match self {
+            VendorFormat::Fp8 => "fp8",
+            VendorFormat::Nvfp4 => "nvfp4",
+            VendorFormat::Mxfp8 => "mxfp8",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.name() == s)
+    }
+
+    /// The `.base` dtype `--store original` writes it as.
+    pub fn stored_dtype(self) -> TensorDtype {
+        match self {
+            VendorFormat::Fp8 => TensorDtype::Fp8E4m3,
+            VendorFormat::Nvfp4 => TensorDtype::Nvfp4,
+            VendorFormat::Mxfp8 => TensorDtype::Mxfp8,
+        }
+    }
+}
+
+/// The two nvfp4 layouts: ModelOpt per-tensor (`weight_scale_2`) and the
+/// stacked expert form with a per-expert `amax / outer_scale_denominator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nvfp4Flavour {
+    Modelopt,
+    Stacked,
+}
+
+impl Nvfp4Flavour {
+    pub fn name(self) -> &'static str {
+        match self {
+            Nvfp4Flavour::Modelopt => "modelopt",
+            Nvfp4Flavour::Stacked => "stacked",
+        }
+    }
+}
+
+/// One vendor-quantized checkpoint tensor: its format and the checkpoint
+/// tensors that make it up.
+#[derive(Debug, Clone)]
+pub struct VendorTensor {
+    pub format: VendorFormat,
+    /// nvfp4 only.
+    pub flavour: Option<Nvfp4Flavour>,
+    /// Logical (decoded) shape, outermost first (nvfp4: K = 2 x code bytes).
+    pub shape: Vec<u64>,
+    /// fp8: the `[bo, bi]` scale block (per tensor: `[every row, K]`).
+    pub block: Option<[u64; 2]>,
+    /// The codes tensor (the name the tensor is listed under).
+    pub codes: String,
+    /// The block scales (fp8 `weight_scale_inv` / `weight_scale`, nvfp4 e4m3,
+    /// mxfp8 ue8m0).
+    pub scale: String,
+    /// nvfp4 modelopt: `weight_scale_2`, and `input_scale` when shipped.
+    pub scale_2: Option<String>,
+    pub input_scale: Option<String>,
+    /// nvfp4 stacked: `_amax` and `_outer_scale_denominator`.
+    pub amax: Option<String>,
+    pub denominator: Option<String>,
+}
+
+impl VendorTensor {
+    /// Every checkpoint tensor consumed, codes first.
+    pub fn sources(&self) -> Vec<String> {
+        let mut v = vec![self.codes.clone(), self.scale.clone()];
+        for p in [
+            &self.scale_2,
+            &self.input_scale,
+            &self.amax,
+            &self.denominator,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.push(p.clone());
+        }
+        v
+    }
 }
 
 #[derive(Deserialize)]
@@ -180,103 +287,447 @@ impl HfDir {
             chat_template_jinja,
             shards,
             lookup,
-            fp8_scales: BTreeMap::new(),
-            fp8_scale_names: BTreeSet::new(),
-            fp8_block: None,
+            vendor: BTreeMap::new(),
+            vendor_parts: BTreeSet::new(),
         };
-        hf.pair_fp8_block_scales()?;
+        hf.detect_vendor_tensors()?;
         Ok(hf)
     }
 
-    /// Pair every e4m3 `<stem>.weight` with its `<stem>.weight_scale_inv`
-    /// and check each scale covers its weight at the declared block size,
-    /// so a malformed checkpoint fails at open rather than mid-convert.
-    fn pair_fp8_block_scales(&mut self) -> Result<()> {
-        let qc = self.config.get("quantization_config");
-        let block = match qc {
-            Some(qc) if qc.get("quant_method").and_then(|v| v.as_str()) == Some("fp8") => {
-                if let Some(fmt) = qc.get("fmt").and_then(|v| v.as_str()) {
-                    if fmt != "e4m3" {
-                        bail!("fp8 checkpoint with fmt {fmt:?}: only e4m3 is supported");
-                    }
-                }
-                let bs: Vec<u64> = qc
-                    .get("weight_block_size")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
-                    .unwrap_or_default();
-                if bs.len() != 2 || bs.contains(&0) {
-                    bail!(
-                        "fp8 checkpoint: quantization_config.weight_block_size must be \
-                         [rows, cols], got {:?}",
-                        qc.get("weight_block_size")
-                    );
-                }
-                Some([bs[0], bs[1]])
-            }
-            _ => None,
+    /// `quantization_config.weight_block_size` of a `quant_method: fp8`
+    /// checkpoint (refusing a non-e4m3 `fmt` or a malformed block).
+    fn fp8_config_block(&self) -> Result<Option<[u64; 2]>> {
+        let Some(qc) = self.config.get("quantization_config") else {
+            return Ok(None);
         };
+        if qc.get("quant_method").and_then(|v| v.as_str()) != Some("fp8") {
+            return Ok(None);
+        }
+        if let Some(fmt) = qc.get("fmt").and_then(|v| v.as_str()) {
+            if fmt != "e4m3" {
+                bail!("fp8 checkpoint with fmt {fmt:?}: only e4m3 is supported");
+            }
+        }
+        let Some(bs) = qc.get("weight_block_size") else {
+            return Ok(None); // a per-tensor fp8 checkpoint declares no block
+        };
+        let bs: Vec<u64> = bs
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+        if bs.len() != 2 || bs.contains(&0) {
+            bail!(
+                "fp8 checkpoint: quantization_config.weight_block_size must be \
+                 [rows, cols], got {:?}",
+                qc.get("weight_block_size")
+            );
+        }
+        Ok(Some([bs[0], bs[1]]))
+    }
+
+    fn info_of(&self, name: &str) -> Option<&StTensorInfo> {
+        let &(si, ti) = self.lookup.get(name)?;
+        Some(&self.shards[si].tensors[ti])
+    }
+
+    /// Recognise every vendor-quantized tensor (`STORE_CONTRACT.md` §1) and
+    /// check its parts' shapes, so a malformed checkpoint fails at open
+    /// rather than mid-convert.
+    fn detect_vendor_tensors(&mut self) -> Result<()> {
+        let block = self.fp8_config_block()?;
+        let numel = |i: &StTensorInfo| -> u64 { i.shape.iter().product() };
+        let float_dtype = |d: StDtype| matches!(d, StDtype::F32 | StDtype::Bf16 | StDtype::F16);
+        let mut found: Vec<VendorTensor> = Vec::new();
         for (name, &(si, ti)) in &self.lookup {
             let info = &self.shards[si].tensors[ti];
-            if info.dtype != StDtype::F8E4m3 {
-                continue;
+            let get = |n: &str| self.info_of(n);
+            match info.dtype {
+                StDtype::F8E4m3 => {
+                    // fp8 block (`<s>.weight_scale_inv`) first, then the one
+                    // `_scale` name that is fp8 per-tensor (a float scalar)
+                    // or mxfp8 (U8 ue8m0 grid): `<s>.weight` + `_scale` is
+                    // both `<s>.weight_scale` and `<p>_scale`.
+                    if let Some(stem) = name.strip_suffix(".weight") {
+                        let inv = format!("{stem}.weight_scale_inv");
+                        if let Some(sinfo) = get(&inv) {
+                            let Some([bo, bi]) = block else {
+                                bail!(
+                                    "{name} is F8_E4M3 with a weight_scale_inv sibling, but config.json \
+                                     declares no fp8 quantization_config (weight_block_size unknown)"
+                                );
+                            };
+                            if info.shape.len() != 2 {
+                                bail!(
+                                    "fp8 block weight {name} has shape {:?}; only 2-D is supported",
+                                    info.shape
+                                );
+                            }
+                            let want = [info.shape[0].div_ceil(bo), info.shape[1].div_ceil(bi)];
+                            if sinfo.shape != want || !float_dtype(sinfo.dtype) {
+                                bail!(
+                                    "{inv} has shape {:?} ({:?}); {name} {:?} at block [{bo}, {bi}] needs \
+                                     {:?} (F32 / BF16)",
+                                    sinfo.shape,
+                                    sinfo.dtype,
+                                    info.shape,
+                                    want
+                                );
+                            }
+                            found.push(VendorTensor {
+                                format: VendorFormat::Fp8,
+                                flavour: None,
+                                shape: info.shape.clone(),
+                                block: Some([bo, bi]),
+                                codes: name.clone(),
+                                scale: inv,
+                                scale_2: None,
+                                input_scale: None,
+                                amax: None,
+                                denominator: None,
+                            });
+                            continue;
+                        }
+                    }
+                    let scale = format!("{name}_scale");
+                    let Some(sinfo) = get(&scale) else {
+                        continue; // unscaled e4m3: refused by tensor_to_f32
+                    };
+                    if info.shape.len() < 2 {
+                        bail!(
+                            "{name}: an F8_E4M3 weight must be at least 2-D, got {:?}",
+                            info.shape
+                        );
+                    }
+                    let k = info.shape[info.shape.len() - 1];
+                    let rows: u64 = info.shape[..info.shape.len() - 1].iter().product();
+                    if float_dtype(sinfo.dtype) && numel(sinfo) == 1 {
+                        // Per tensor: one scale whose block is the whole
+                        // tensor, [every row, K].
+                        found.push(VendorTensor {
+                            format: VendorFormat::Fp8,
+                            flavour: None,
+                            shape: info.shape.clone(),
+                            block: Some([rows, k]),
+                            codes: name.clone(),
+                            scale,
+                            scale_2: None,
+                            input_scale: None,
+                            amax: None,
+                            denominator: None,
+                        });
+                    } else if sinfo.dtype == StDtype::U8 {
+                        if get(&format!("{name}_amax")).is_some() {
+                            bail!("{name}: F8_E4M3 codes with a U8 `_scale` and an `_amax` match no known vendor layout");
+                        }
+                        let mut want = info.shape.clone();
+                        *want.last_mut().unwrap() = k.div_ceil(32);
+                        if sinfo.shape != want {
+                            bail!(
+                                "mxfp8 {name} {:?}: {scale} has shape {:?}, one ue8m0 per (row, 32 columns) is {want:?}",
+                                info.shape,
+                                sinfo.shape
+                            );
+                        }
+                        found.push(VendorTensor {
+                            format: VendorFormat::Mxfp8,
+                            flavour: None,
+                            shape: info.shape.clone(),
+                            block: None,
+                            codes: name.clone(),
+                            scale,
+                            scale_2: None,
+                            input_scale: None,
+                            amax: None,
+                            denominator: None,
+                        });
+                    } else {
+                        bail!(
+                            "{name}: F8_E4M3 codes with {scale} {:?} {:?}: neither a one-value fp8 \
+                             scale nor an mxfp8 U8 ue8m0 grid",
+                            sinfo.dtype,
+                            sinfo.shape
+                        );
+                    }
+                }
+                StDtype::U8 => {
+                    let nvfp4_shape = |scale: &str| -> Result<Vec<u64>> {
+                        let sinfo = get(scale).expect("caller checked");
+                        if info.shape.is_empty() {
+                            bail!("nvfp4 codes {name} are a scalar");
+                        }
+                        let mut logical = info.shape.clone();
+                        *logical.last_mut().unwrap() *= 2;
+                        let k = *logical.last().unwrap();
+                        let mut want = logical.clone();
+                        *want.last_mut().unwrap() = k / 16;
+                        if k % 16 != 0 || sinfo.shape != want || sinfo.dtype != StDtype::F8E4m3 {
+                            bail!(
+                                "nvfp4 {name} (logical {logical:?}): {scale} is {:?} {:?}, one e4m3 per 16 \
+                                 along K is F8_E4M3 {want:?}",
+                                sinfo.dtype,
+                                sinfo.shape
+                            );
+                        }
+                        Ok(logical)
+                    };
+                    if let Some(stem) = name.strip_suffix(".weight") {
+                        let scale = format!("{stem}.weight_scale");
+                        let scale_2 = format!("{stem}.weight_scale_2");
+                        if get(&scale).is_some_and(|i| i.dtype == StDtype::F8E4m3) {
+                            if let Some(s2) = get(&scale_2) {
+                                let shape = nvfp4_shape(&scale)?;
+                                if numel(s2) != 1 || !float_dtype(s2.dtype) {
+                                    bail!(
+                                        "{scale_2} must be one f32 value, got {:?} {:?}",
+                                        s2.dtype,
+                                        s2.shape
+                                    );
+                                }
+                                let input = format!("{stem}.input_scale");
+                                let input_scale = match get(&input) {
+                                    Some(i) if numel(i) == 1 && float_dtype(i.dtype) => Some(input),
+                                    Some(i) => bail!(
+                                        "{input} must be one f32 value, got {:?} {:?}",
+                                        i.dtype,
+                                        i.shape
+                                    ),
+                                    None => None,
+                                };
+                                found.push(VendorTensor {
+                                    format: VendorFormat::Nvfp4,
+                                    flavour: Some(Nvfp4Flavour::Modelopt),
+                                    shape,
+                                    block: None,
+                                    codes: name.clone(),
+                                    scale,
+                                    scale_2: Some(scale_2),
+                                    input_scale,
+                                    amax: None,
+                                    denominator: None,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    let scale = format!("{name}_scale");
+                    let amax = format!("{name}_amax");
+                    let den = format!("{name}_outer_scale_denominator");
+                    if get(&scale).is_some_and(|i| i.dtype == StDtype::F8E4m3) {
+                        let (Some(ai), Some(di)) = (get(&amax), get(&den)) else {
+                            bail!(
+                                "{name}: U8 codes with an F8_E4M3 {scale} but no {amax} + {den} (stacked \
+                                 nvfp4) nor a `.weight_scale_2` (modelopt nvfp4)"
+                            );
+                        };
+                        let shape = nvfp4_shape(&scale)?;
+                        let e: u64 = shape[..shape.len() - 2].iter().product();
+                        if numel(ai) != e || !float_dtype(ai.dtype) {
+                            bail!(
+                                "{amax} is {:?} {:?}; {name} stacks {e} experts",
+                                ai.dtype,
+                                ai.shape
+                            );
+                        }
+                        if !(numel(di) == 1 || numel(di) == e) || !float_dtype(di.dtype) {
+                            bail!(
+                                "{den} is {:?} {:?}; one value or one per expert ({e})",
+                                di.dtype,
+                                di.shape
+                            );
+                        }
+                        found.push(VendorTensor {
+                            format: VendorFormat::Nvfp4,
+                            flavour: Some(Nvfp4Flavour::Stacked),
+                            shape,
+                            block: None,
+                            codes: name.clone(),
+                            scale,
+                            scale_2: None,
+                            input_scale: None,
+                            amax: Some(amax),
+                            denominator: Some(den),
+                        });
+                    } else if let Some(stem) = name.strip_suffix(".weight") {
+                        if get(&format!("{stem}.weight_scale"))
+                            .is_some_and(|i| i.dtype == StDtype::F8E4m3)
+                        {
+                            bail!(
+                                "{name}: U8 codes with an F8_E4M3 {stem}.weight_scale but no \
+                                 {stem}.weight_scale_2 (modelopt nvfp4 needs its global scale)"
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
-            let Some(stem) = name.strip_suffix(".weight") else {
-                continue;
-            };
-            let scale = format!("{stem}.weight_scale_inv");
-            let Some(&(ssi, sti)) = self.lookup.get(&scale) else {
-                continue;
-            };
-            let Some([bo, bi]) = block else {
-                bail!(
-                    "{name} is F8_E4M3 with a weight_scale_inv sibling, but config.json \
-                     declares no fp8 quantization_config (weight_block_size unknown)"
-                );
-            };
-            if info.shape.len() != 2 {
-                bail!(
-                    "fp8 block weight {name} has shape {:?}; only 2-D is supported",
-                    info.shape
-                );
-            }
-            let want = [info.shape[0].div_ceil(bo), info.shape[1].div_ceil(bi)];
-            let sinfo = &self.shards[ssi].tensors[sti];
-            if sinfo.shape != want {
-                bail!(
-                    "{scale} has shape {:?}; {name} {:?} at block [{bo}, {bi}] needs {:?}",
-                    sinfo.shape,
-                    info.shape,
-                    want
-                );
-            }
-            self.fp8_scales.insert(name.clone(), scale.clone());
-            self.fp8_scale_names.insert(scale);
         }
-        if !self.fp8_scales.is_empty() {
-            self.fp8_block = block;
+        for v in found {
+            for p in v.sources().into_iter().skip(1) {
+                self.vendor_parts.insert(p);
+            }
+            self.vendor.insert(v.codes.clone(), v);
         }
         Ok(())
     }
 
-    /// `[rows, cols]` block size when this is a block-FP8 checkpoint whose
-    /// e4m3 weights `tensor_to_f32` dequantizes.
+    /// The vendor-quantized tensor listed under `name` (its codes), if any.
+    pub fn vendor_tensor(&self, name: &str) -> Option<&VendorTensor> {
+        self.vendor.get(name)
+    }
+
+    /// Every vendor-quantized tensor, by codes name.
+    pub fn vendor_tensors(&self) -> impl Iterator<Item = &VendorTensor> {
+        self.vendor.values()
+    }
+
+    /// `[rows, cols]` block size when this is a block-FP8 checkpoint.
     pub fn fp8_block_size(&self) -> Option<[u64; 2]> {
-        self.fp8_block
+        self.vendor
+            .values()
+            .find(|v| v.format == VendorFormat::Fp8 && v.scale.ends_with("_scale_inv"))
+            .and_then(|v| v.block)
     }
 
-    /// Number of e4m3 weights dequantized through a block scale.
-    pub fn fp8_weight_count(&self) -> usize {
-        self.fp8_scales.len()
+    /// Number of vendor tensors of `format`.
+    pub fn vendor_count(&self, format: VendorFormat) -> usize {
+        self.vendor.values().filter(|v| v.format == format).count()
     }
 
-    /// Every tensor the checkpoint holds, minus the block-FP8 scales that
-    /// `tensor_to_f32` folds into their weights.
+    /// Every tensor the checkpoint holds, minus the scale / sidecar tensors
+    /// of its vendor-quantized tensors (consumed by `tensor_to_f32` /
+    /// `stored_payload` of the codes tensor).
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.lookup
             .keys()
-            .filter(|n| !self.fp8_scale_names.contains(*n))
+            .filter(|n| !self.vendor_parts.contains(*n))
             .map(|s| s.as_str())
+    }
+
+    /// The logical shape of a tensor: a vendor tensor's decoded shape (nvfp4
+    /// codes hold two values a byte), the stored shape otherwise.
+    pub fn logical_shape(&self, name: &str) -> Option<Vec<u64>> {
+        if let Some(v) = self.vendor.get(name) {
+            return Some(v.shape.clone());
+        }
+        self.tensor_info(name).map(|i| i.shape.clone())
+    }
+
+    /// A float tensor's values as f32 bytes (scale grids, scalar sidecars).
+    fn f32_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        Ok(self
+            .tensor_to_f32(name)?
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect())
+    }
+
+    fn raw(&self, name: &str) -> Result<&[u8]> {
+        self.tensor_bytes(name)
+            .with_context(|| format!("tensor {name} missing"))
+    }
+
+    /// The vendor tensor `name` in its `.base` stored layout (codes and
+    /// scales copied byte for byte; scale grids and globals as f32): what
+    /// `--store original` writes. None for a tensor that is not vendor-quantized.
+    pub fn stored_payload(&self, name: &str) -> Result<Option<StoredPayload>> {
+        let Some(v) = self.vendor.get(name) else {
+            return Ok(None);
+        };
+        let codes = self.raw(&v.codes)?.to_vec();
+        Ok(Some(match v.format {
+            VendorFormat::Fp8 => {
+                let scales = self.f32_bytes(&v.scale)?;
+                let [bo, bi] = v.block.expect("fp8 has a block");
+                StoredPayload {
+                    dtype: TensorDtype::Fp8E4m3,
+                    codes,
+                    scales,
+                    biases: Vec::new(),
+                    group_size: None,
+                    scale_dtype: None,
+                    block: Some([u32::try_from(bo)?, u32::try_from(bi)?]),
+                }
+            }
+            VendorFormat::Mxfp8 => StoredPayload {
+                dtype: TensorDtype::Mxfp8,
+                codes,
+                scales: self.raw(&v.scale)?.to_vec(),
+                biases: Vec::new(),
+                group_size: Some(base_format::vendor::MXFP8_GROUP as u32),
+                scale_dtype: Some(ScaleDtype::E8m0),
+                block: None,
+            },
+            VendorFormat::Nvfp4 => {
+                let pairs: Vec<[f32; 2]> = match v.flavour.expect("nvfp4 has a flavour") {
+                    // One [weight_scale_2, input_scale] pair per source tensor
+                    // (input scale 1.0 when none is shipped).
+                    Nvfp4Flavour::Modelopt => {
+                        let g = self.tensor_to_f32(v.scale_2.as_ref().unwrap())?[0];
+                        let i = match &v.input_scale {
+                            Some(n) => self.tensor_to_f32(n)?[0],
+                            None => 1.0,
+                        };
+                        vec![[g, i]]
+                    }
+                    // One per expert: the f32 quotient amax[e] / denominator
+                    // (transformers' Inkling2LoopDequantizeExperts), input 1.0.
+                    Nvfp4Flavour::Stacked => self
+                        .stacked_globals(v)?
+                        .into_iter()
+                        .map(|g| [g, 1.0])
+                        .collect(),
+                };
+                StoredPayload {
+                    dtype: TensorDtype::Nvfp4,
+                    codes,
+                    scales: self.raw(&v.scale)?.to_vec(),
+                    biases: pairs
+                        .iter()
+                        .flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes()))
+                        .collect(),
+                    group_size: Some(base_format::vendor::NVFP4_GROUP as u32),
+                    scale_dtype: Some(ScaleDtype::E4m3),
+                    block: None,
+                }
+            }
+        }))
+    }
+
+    /// Stacked nvfp4: the per-expert global `f32(amax[e]) / f32(den)`.
+    fn stacked_globals(&self, v: &VendorTensor) -> Result<Vec<f32>> {
+        let amax = self.tensor_to_f32(v.amax.as_ref().unwrap())?;
+        let den = self.tensor_to_f32(v.denominator.as_ref().unwrap())?;
+        Ok(amax
+            .iter()
+            .enumerate()
+            .map(|(e, &a)| a / if den.len() == 1 { den[0] } else { den[e] })
+            .collect())
+    }
+
+    /// Exact f32 decode of a vendor tensor, in its flavour's own order
+    /// (`STORE_CONTRACT.md` §1).
+    fn vendor_to_f32(&self, v: &VendorTensor) -> Result<Vec<f32>> {
+        if v.flavour == Some(Nvfp4Flavour::Modelopt) {
+            // modelopt: the block scale is formed first,
+            // e2m1 * (f32(weight_scale) * weight_scale_2).
+            let codes = self.raw(&v.codes)?;
+            let scales = self.raw(&v.scale)?;
+            let g = self.tensor_to_f32(v.scale_2.as_ref().unwrap())?[0];
+            let lut: [f32; 256] = std::array::from_fn(|i| e4m3fn_to_f32(i as u8) * g);
+            let mut out = Vec::with_capacity(codes.len() * 2);
+            for (i, &b) in codes.iter().enumerate() {
+                let s = lut[scales[(2 * i) / 16] as usize];
+                out.push(base_format::vendor::e2m1_to_f32(b & 0x0F) * s);
+                out.push(base_format::vendor::e2m1_to_f32(b >> 4) * s);
+            }
+            return Ok(out);
+        }
+        // fp8, mxfp8 and stacked nvfp4: the stored layout's value is the
+        // format's value (fp8 `e4m3 * scale`; mxfp8 `e4m3 * 2^(s-127)`;
+        // stacked `(e2m1 * e4m3) * (amax / den)`), so decode that.
+        let p = self.stored_payload(&v.codes)?.expect("a vendor tensor");
+        p.decode(&v.shape)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", v.codes))
     }
 
     pub fn tensor_info(&self, name: &str) -> Option<&StTensorInfo> {
@@ -308,6 +759,9 @@ impl HfDir {
     /// dtype. Does not handle MLX-packed uint32 tensors; those are in
     /// the `mlx` module.
     pub fn tensor_to_f32(&self, name: &str) -> Result<Vec<f32>> {
+        if let Some(v) = self.vendor.get(name) {
+            return self.vendor_to_f32(v);
+        }
         let info = self
             .tensor_info(name)
             .with_context(|| format!("tensor {name} not found"))?;
@@ -343,65 +797,18 @@ impl HfDir {
                 .iter()
                 .map(|&b| if b != 0 { 1.0 } else { 0.0 })
                 .collect(),
-            StDtype::F8E4m3 => {
-                // Unscaled e4m3 is off by the block scale (often 1e-3..1e-1),
-                // so a weight without one is refused, never decoded raw.
-                let scale_name = self.fp8_scales.get(name).with_context(|| {
-                    format!(
-                        "tensor {name} is F8_E4M3 with no <stem>.weight_scale_inv block \
-                         scale to dequantize it"
-                    )
-                })?;
-                let [bo, bi] = self.fp8_block.expect("set whenever a scale is paired");
-                let scale = self.tensor_to_f32(scale_name)?;
-                dequant_fp8_block(bytes, &info.shape, &scale, bo as usize, bi as usize)
-            }
+            // Unscaled e4m3 is off by the block scale (often 1e-3..1e-1),
+            // so a weight without one is refused, never decoded raw.
+            StDtype::F8E4m3 => bail!(
+                "tensor {name} is F8_E4M3 with no <stem>.weight_scale_inv block scale \
+                 (nor a one-value <stem>.weight_scale, nor an mxfp8 _scale) to dequantize it"
+            ),
             other => bail!(
                 "tensor_to_f32: unsupported safetensors dtype {:?} (tensor {name}, {n} values)",
                 other
             ),
         })
     }
-}
-
-/// OCP e4m3fn (the `F8_E4M3` safetensors dtype): 1 sign, 4 exponent
-/// (bias 7), 3 mantissa bits, no infinities; S.1111.111 is NaN, so the
-/// largest finite magnitude is 448.
-pub fn e4m3fn_to_f32(b: u8) -> f32 {
-    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
-    let exp = ((b >> 3) & 0x0F) as i32;
-    let man = (b & 0x07) as f32;
-    if exp == 0x0F && b & 0x07 == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        // Subnormal: 0.mmm × 2^-6.
-        return sign * (man / 8.0) * 2f32.powi(-6);
-    }
-    sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
-}
-
-/// Dequantize a row-major `[rows, cols]` e4m3 weight against its
-/// `[ceil(rows/bo), ceil(cols/bi)]` block scale: `w[r][c] = e4m3(q[r][c])
-/// × scale[r/bo][c/bi]`. (The checkpoint calls it `weight_scale_inv`,
-/// but it is the factor the stored codes are multiplied by — DeepSeek's
-/// own `weight_dequant` is `x * s`.)
-fn dequant_fp8_block(bytes: &[u8], shape: &[u64], scale: &[f32], bo: usize, bi: usize) -> Vec<f32> {
-    let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-    let scale_cols = cols.div_ceil(bi);
-    debug_assert_eq!(bytes.len(), rows * cols);
-    debug_assert_eq!(scale.len(), rows.div_ceil(bo) * scale_cols);
-    let lut: [f32; 256] = std::array::from_fn(|i| e4m3fn_to_f32(i as u8));
-    let mut out = Vec::with_capacity(rows * cols);
-    for (r, row) in bytes.chunks_exact(cols).enumerate() {
-        let srow = &scale[(r / bo) * scale_cols..][..scale_cols];
-        out.extend(
-            row.iter()
-                .enumerate()
-                .map(|(c, &q)| lut[q as usize] * srow[c / bi]),
-        );
-    }
-    out
 }
 
 fn read_optional_json(path: &Path) -> Result<Option<serde_json::Value>> {
@@ -624,7 +1031,7 @@ mod fp8_tests {
         );
         let hf = HfDir::open(tmp.path()).unwrap();
         assert_eq!(hf.fp8_block_size(), Some([2, 2]));
-        assert_eq!(hf.fp8_weight_count(), 1);
+        assert_eq!(hf.vendor_count(super::VendorFormat::Fp8), 1);
         let names: Vec<&str> = hf.tensor_names().collect();
         assert_eq!(
             names,
@@ -640,6 +1047,145 @@ mod fp8_tests {
         ];
         assert_eq!(w, want);
         assert_eq!(hf.tensor_to_f32("n.weight").unwrap(), [1.0, 2.0]);
+    }
+
+    fn u8s(v: &[u8]) -> Vec<u8> {
+        v.to_vec()
+    }
+
+    fn plain_config(dir: &Path) {
+        std::fs::write(dir.join("config.json"), br#"{"model_type": "test"}"#).unwrap();
+    }
+
+    /// The §1 formulas, written out by hand on one 16-wide row each.
+    #[test]
+    fn nvfp4_flavours_decode_in_their_own_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        plain_config(tmp.path());
+        // modelopt: nibbles 0..16 (levels 0..6, then the negatives), block
+        // scale e4m3 0x40 = 2.0, global 0.3: e2m1 * (2.0 * 0.3).
+        let codes: Vec<u8> = (0..8u8).map(|i| (2 * i) | ((2 * i + 1) << 4)).collect();
+        // stacked [2, 1, 16]: amax [3, 5], denominator 4: (e2m1 * 2.0) * (amax / 4).
+        let mut st = codes.clone();
+        st.extend_from_slice(&codes);
+        write_safetensors(
+            &tmp.path().join("model.safetensors"),
+            &[
+                ("m.weight", "U8", &[1, 8], codes.clone()),
+                ("m.weight_scale", "F8_E4M3", &[1, 1], u8s(&[0x40])),
+                ("m.weight_scale_2", "F32", &[], f32_bytes(&[0.3])),
+                ("w13", "U8", &[2, 1, 8], st),
+                ("w13_scale", "F8_E4M3", &[2, 1, 1], u8s(&[0x40, 0x40])),
+                ("w13_amax", "F32", &[2], f32_bytes(&[3.0, 5.0])),
+                ("w13_outer_scale_denominator", "F32", &[], f32_bytes(&[4.0])),
+            ],
+        );
+        let hf = HfDir::open(tmp.path()).unwrap();
+        let names: Vec<&str> = hf.tensor_names().collect();
+        assert_eq!(names, ["m.weight", "w13"], "scales and sidecars are hidden");
+        let levels = base_format::vendor::E2M1_LEVELS;
+        let e2m1 = |i: usize| if i < 8 { levels[i] } else { -levels[i - 8] };
+        let m = hf.tensor_to_f32("m.weight").unwrap();
+        let want: Vec<f32> = (0..16).map(|i| e2m1(i) * (2.0f32 * 0.3f32)).collect();
+        assert_eq!(m, want);
+        assert_eq!(hf.logical_shape("m.weight").unwrap(), [1, 16]);
+        let v = hf.tensor_to_f32("w13").unwrap();
+        let want: Vec<f32> = [3.0f32, 5.0]
+            .iter()
+            .flat_map(|a| (0..16).map(move |i| (e2m1(i) * 2.0f32) * (a / 4.0f32)))
+            .collect();
+        assert_eq!(v, want);
+        let w = hf.vendor_tensor("w13").unwrap();
+        assert_eq!(w.flavour, Some(super::Nvfp4Flavour::Stacked));
+        assert_eq!(w.sources().len(), 4);
+        // The stored payload: codes and scales verbatim, one pair per expert.
+        let p = hf.stored_payload("w13").unwrap().unwrap();
+        assert_eq!(p.scales, [0x40, 0x40]);
+        assert_eq!(p.biases, f32_bytes(&[0.75, 1.0, 1.25, 1.0]));
+        // modelopt without input_scale: pair [scale_2, 1.0].
+        let p = hf.stored_payload("m.weight").unwrap().unwrap();
+        assert_eq!(p.biases, f32_bytes(&[0.3, 1.0]));
+    }
+
+    #[test]
+    fn mxfp8_and_per_tensor_fp8_decode() {
+        let tmp = tempfile::tempdir().unwrap();
+        plain_config(tmp.path());
+        // mxfp8 [1, 40]: two scale columns (32 + a ragged 8): 2^(126-127), 2^(130-127).
+        // fp8 per tensor [2, 2] with a one-value F32 scale.
+        write_safetensors(
+            &tmp.path().join("model.safetensors"),
+            &[
+                ("x.weight", "F8_E4M3", &[1, 40], vec![0x38; 40]),
+                ("x.weight_scale", "U8", &[1, 2], u8s(&[126, 130])),
+                ("y.weight", "F8_E4M3", &[2, 2], vec![0x38, 0x3C, 0xB8, 0x00]),
+                ("y.weight_scale", "F32", &[1], f32_bytes(&[0.125])),
+            ],
+        );
+        let hf = HfDir::open(tmp.path()).unwrap();
+        assert_eq!(
+            hf.vendor_tensor("x.weight").unwrap().format,
+            super::VendorFormat::Mxfp8
+        );
+        let x = hf.tensor_to_f32("x.weight").unwrap();
+        assert!(x[..32].iter().all(|&v| v == 0.5) && x[32..].iter().all(|&v| v == 8.0));
+        let y = hf.vendor_tensor("y.weight").unwrap();
+        assert_eq!(
+            (y.format, y.block),
+            (super::VendorFormat::Fp8, Some([2, 2]))
+        );
+        assert_eq!(
+            hf.tensor_to_f32("y.weight").unwrap(),
+            [0.125, 0.1875, -0.125, 0.0]
+        );
+        let names: Vec<&str> = hf.tensor_names().collect();
+        assert_eq!(names, ["x.weight", "y.weight"]);
+    }
+
+    #[test]
+    fn malformed_vendor_layouts_fail_at_open() {
+        let case = |ts: &[(&str, &str, &[u64], Vec<u8>)], want: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            plain_config(tmp.path());
+            write_safetensors(&tmp.path().join("model.safetensors"), ts);
+            let err = refusal(HfDir::open(tmp.path()));
+            assert!(err.contains(want), "{want}: {err}");
+        };
+        // modelopt codes + block scales without the global.
+        case(
+            &[
+                ("m.weight", "U8", &[1, 8], vec![0; 8]),
+                ("m.weight_scale", "F8_E4M3", &[1, 1], vec![0x38]),
+            ],
+            "weight_scale_2",
+        );
+        // nvfp4 block scales of the wrong shape.
+        case(
+            &[
+                ("m.weight", "U8", &[1, 8], vec![0; 8]),
+                ("m.weight_scale", "F8_E4M3", &[1, 2], vec![0x38; 2]),
+                ("m.weight_scale_2", "F32", &[], f32_bytes(&[1.0])),
+            ],
+            "one e4m3 per 16",
+        );
+        // mxfp8 scales of the wrong shape.
+        case(
+            &[
+                ("x", "F8_E4M3", &[2, 64], vec![0x38; 128]),
+                ("x_scale", "U8", &[2, 1], vec![127; 2]),
+            ],
+            "one ue8m0 per (row, 32 columns)",
+        );
+        // stacked amax that does not cover every expert.
+        case(
+            &[
+                ("w", "U8", &[2, 1, 8], vec![0; 16]),
+                ("w_scale", "F8_E4M3", &[2, 1, 1], vec![0x38; 2]),
+                ("w_amax", "F32", &[1], f32_bytes(&[1.0])),
+                ("w_outer_scale_denominator", "F32", &[], f32_bytes(&[1.0])),
+            ],
+            "stacks 2 experts",
+        );
     }
 
     #[test]

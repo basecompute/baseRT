@@ -262,8 +262,25 @@ const ModelConfigC = koffi.struct("BaseRTModelConfig", {
   indexer_budget: "uint32",
   indexer_compress: "uint32",
   _q4_pad: "uint32",
-  // uint64_t: the struct is 8-byte aligned from here on (2144 bytes).
+  // uint64_t: the struct is 8-byte aligned from here on.
   ngram_mult: koffi.array("uint64", 4),
+  // Inkling 2 Mini (inkling2_loop; 0 = not applicable): 2144 -> 2208 bytes.
+  ink_loop_start: "uint32",
+  ink_loop_end: "uint32",
+  ink_loop_passes: "uint32",
+  ink_gate_rank: "uint32",
+  ink_block_layers: "uint32",
+  ink_d_rel: "uint32",
+  ink_rel_extent: "uint32",
+  ink_log_floor: "uint32",
+  ink_log_alpha: "float",
+  ink_qk_clip: "float",
+  ink_rel_clip: "float",
+  ink_gate_softcap: "float",
+  ink_up_softcap: "float",
+  ink_route_scale: "float",
+  ink_conv_kernel: "uint32",
+  ink_embed_rows: "uint32",
 });
 
 const SamplingConfigC = koffi.struct("BaseRTSamplingConfig", {

@@ -47,12 +47,15 @@ describe("C struct ABI (offsets match include/baseRT/types.h)", () => {
     expect(koffi.sizeof(ModelConfigC)).toBeGreaterThan(1000);
   });
 
-  test("BaseRTModelConfig is 2144 bytes, 8-byte aligned, with the qwen4_exp tail", () => {
+  test("BaseRTModelConfig is 2208 bytes, 8-byte aligned, with the qwen4_exp and Inkling 2 tails", () => {
     // Exact sizeof(BaseRTModelConfig) from include/baseRT/types.h; must match
     // the Python and Rust mirror tests. The qwen4_exp block starts where the
     // struct ended before it (1792) and its uint64_t ngram_mult[4] raised the
     // alignment from 4 to 8 (2108 pads to 2112).
-    expect(koffi.sizeof(ModelConfigC)).toBe(2144);
+    // The Inkling 2 block (16 four-byte fields) appended 64 bytes after it.
+    expect(koffi.sizeof(ModelConfigC)).toBe(2208);
+    expect(koffi.offsetof(ModelConfigC, "ink_loop_start")).toBe(2144);
+    expect(koffi.offsetof(ModelConfigC, "ink_embed_rows")).toBe(2204);
     expect(koffi.alignof(ModelConfigC)).toBe(8);
     expect(koffi.offsetof(ModelConfigC, "rope_yarn_beta_fast")).toBe(1772);
     expect(koffi.offsetof(ModelConfigC, "hc_count")).toBe(1792);

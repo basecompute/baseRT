@@ -71,10 +71,13 @@ final class BaseRTTests: XCTestCase {
         // copy of include/baseRT/types.h, diffed in CI); must match the
         // Python / Node / Rust mirror tests. The qwen4_exp block appended a
         // uint64_t ngram_mult[4], which raised the alignment from 4 to 8.
-        XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.size, 2144)
+        // The Inkling 2 block (16 four-byte fields) appended 64 bytes.
+        XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.size, 2208)
         XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.alignment, 8)
         XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.offset(of: \.hc_count), 1792)
         XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.offset(of: \.ngram_mult), 2112)
+        XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.offset(of: \.ink_loop_start), 2144)
+        XCTAssertEqual(MemoryLayout<BaseRTModelConfig>.offset(of: \.ink_embed_rows), 2204)
     }
 
     func testModelConfigFromZeroedCStruct() {

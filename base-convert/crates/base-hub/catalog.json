@@ -1,7 +1,34 @@
 {
   "schema": 1,
-  "updated": "2026-11-06",
+  "updated": "2026-12-04",
   "models": [
+    {
+      "id": "basecompute/Inkling-2-Mini",
+      "hf_repo": "basecompute/Inkling-2-Mini",
+      "file": "Inkling-2-Mini.base",
+      "revision": "main",
+      "source_repo": "thinkingmachines/Inkling-2-Mini",
+      "arch": "inkling2_loop",
+      "quant": "default-bf16",
+      "size": 19540492288,
+      "sha256": "b60916698dec369f014622cdfebe9dddc1b684b4165c5d9ebd83424e43d96e31",
+      "backend": "metal"
+    },
+    {
+      "id": "basecompute/Inkling-2-Mini-DFlash2",
+      "hf_repo": "basecompute/Inkling-2-Mini-DFlash2",
+      "file": "Inkling-2-Mini-DFlash2-F16.base",
+      "revision": "main",
+      "arch": "dflash",
+      "quant": "default-f16",
+      "size": 1911362048,
+      "sha256": "5019b87a0d93e4322a81a1d5c7b3c854b34edebd73f7128cec01dae7a9dd3be9",
+      "speculator": "dflash",
+      "source_repo": "incoai/Inkling-2-Mini-DFlash2",
+      "speculator_for": "basecompute/Inkling-2-Mini",
+      "speculator_rank": 1,
+      "speculator_auto": true
+    },
     {
       "id": "basecompute/Llama-3.1-8B-Instruct",
       "hf_repo": "basecompute/Llama-3.1-8B-Instruct",
@@ -147,7 +174,8 @@
       "arch": "muse_glimmer",
       "quant": "default-q4k-dynamic",
       "size": 20952383488,
-      "sha256": "1eb639041f638099f6b1f7415c808cd6762b52be672d4ff5ef97829cc7669876"
+      "sha256": "1eb639041f638099f6b1f7415c808cd6762b52be672d4ff5ef97829cc7669876",
+      "backend": "metal"
     },
     {
       "id": "basecompute/Muse-Glimmer-30B",
@@ -158,7 +186,8 @@
       "arch": "muse_glimmer",
       "quant": "q4k-17gb",
       "size": 18054873088,
-      "sha256": "9c323d37c192e45375a936828427f50c7a303d5772465f672df478b1f8cfc1d2"
+      "sha256": "9c323d37c192e45375a936828427f50c7a303d5772465f672df478b1f8cfc1d2",
+      "backend": "metal"
     },
     {
       "id": "basecompute/Qwen3-0.6B",

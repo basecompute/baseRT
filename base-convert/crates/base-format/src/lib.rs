@@ -6,6 +6,7 @@ mod error;
 mod header;
 mod reader;
 mod slots;
+pub mod vendor;
 mod writer;
 
 pub use error::{Error, Result};

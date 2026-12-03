@@ -329,6 +329,30 @@ typedef struct {
     uint32_t indexer_compress;
     uint32_t _q4_pad;
     uint64_t ngram_mult[4];  // layer multipliers (int64 in the checkpoint; < 2^63)
+
+    // ── Inkling 2 Mini (inkling2_loop; 0 / empty = not applicable) ───
+    // The loop (layers [start, end) run `passes` times, rank-`gate_rank`
+    // message gates after the first pass), the attention-residual block
+    // size, the relative-position bias (d_rel states, extent), the log
+    // position scaling (floor, alpha), the q/k and relative-state L2 clips,
+    // the expert softcaps, the route scale, the short-conv kernel and the
+    // padded embedding row count (the head is cut to vocab_size rows).
+    uint32_t ink_loop_start;
+    uint32_t ink_loop_end;
+    uint32_t ink_loop_passes;
+    uint32_t ink_gate_rank;
+    uint32_t ink_block_layers;
+    uint32_t ink_d_rel;
+    uint32_t ink_rel_extent;
+    uint32_t ink_log_floor;
+    float ink_log_alpha;
+    float ink_qk_clip;
+    float ink_rel_clip;
+    float ink_gate_softcap;
+    float ink_up_softcap;
+    float ink_route_scale;
+    uint32_t ink_conv_kernel;
+    uint32_t ink_embed_rows;
 } BaseRTModelConfig;
 
 /// Transcription result statistics.

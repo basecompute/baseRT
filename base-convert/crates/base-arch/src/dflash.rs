@@ -394,6 +394,21 @@ fn drafter_config_from_hf(c: &serde_json::Value, kind: &str) -> Result<ArchConfi
     if let Some(cap) = softcap {
         x.insert("drafter_logit_softcap".into(), json!(cap));
     }
+    // Where a DFlash 2 selector takes that cap (`selector_softcap_mode`):
+    // "after_correction" caps each candidate's score after the pair term and
+    // reads the raw rows as unary scores (incoai/Inkling-2-Mini-DFlash2);
+    // "before_correction" (the reference's default) caps the rows first.
+    // Recorded verbatim for the runtime (ModelState::dflash2_sel_post_cap).
+    if let Some(mode) = dc
+        .and_then(|d| d.get("selector_softcap_mode"))
+        .or_else(|| c.get("selector_softcap_mode"))
+        .and_then(|v| v.as_str())
+    {
+        if mode != "after_correction" && mode != "before_correction" {
+            bail!("config.json: selector_softcap_mode {mode:?} is not before_correction / after_correction");
+        }
+        x.insert("selector_softcap_mode".into(), json!(mode));
+    }
     // DFlash 2 (grouped dynamic conv + candidate selector): recorded for
     // the runtime that implements them; DFlash 1 behaviour when absent.
     for k in [
