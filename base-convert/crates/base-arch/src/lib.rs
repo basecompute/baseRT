@@ -335,6 +335,10 @@ pub fn hf_mapper_for_model_type(model_type: &str) -> Option<&'static dyn HfMappe
         // Qwen3.8-Flash-Next: the Qwen3.5-MoE hybrid plus hyper-connections,
         // a per-layer n-gram embedding and the QSA sparse-attention indexer.
         "qwen4_exp" | "qwen4_exp_text" => Some(&qwen::Qwen4ExpHfMapper),
+        // Qwen4: converts as qwen4_exp when its config declares that block
+        // (hyper-connections, PLE n-gram layers, the QSA indexer, routed
+        // experts) and fails the conversion otherwise.
+        "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" => Some(&qwen::Qwen4HfMapper),
         "nomic_bert" | "nomic-bert" => Some(&bert::NomicBertHfMapper),
         // Muse Glimmer: dense SWA/global decoder with a perception (ViT)
         // tower. The multimodal wrapper is `muse_glimmer`
@@ -397,6 +401,10 @@ pub const SUPPORTED_HF_MODEL_TYPES: &[&str] = &[
     "qwen35_moe",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "nomic_bert",
     "gemma",
     "gemma2",

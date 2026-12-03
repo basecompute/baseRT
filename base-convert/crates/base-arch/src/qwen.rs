@@ -417,6 +417,71 @@ impl crate::HfMapper for Qwen4ExpHfMapper {
     }
 }
 
+/// The `text_config` keys that mark the `qwen4_exp` block: the
+/// hyper-connection streams, the PLE n-gram layers and the QSA indexer.
+/// A Qwen4 checkpoint converts through [`Qwen4ExpHfMapper`] only when its
+/// config declares all three.
+pub const QWEN4_EXP_CONFIG_MARKERS: [&str; 3] = ["hc_count", "ple_layer_ids", "indexer_n_heads"];
+
+/// Qwen4 (`qwen4` / `qwen4_moe`, text towers `qwen4_text` /
+/// `qwen4_moe_text`) through the `qwen4_exp` mapper, for the checkpoints
+/// whose block it describes. Qwen3.8-Flash-Next shipped the `qwen4_exp`
+/// layout ahead of a `qwen4` model_type, so a Qwen4 checkpoint that keeps
+/// that layout converts as `qwen4_exp`. One that does not — a missing
+/// marker key, or no routed experts (the `qwen4_exp` engine model is the
+/// MoE block: routed experts plus the gated shared expert) — fails the
+/// conversion instead of producing a bundle that loads and generates with
+/// a misread block.
+pub struct Qwen4HfMapper;
+
+/// Why a `qwen4*` config cannot convert as `qwen4_exp`, or `Ok`.
+pub fn qwen4_check_config(c: &serde_json::Value) -> Result<()> {
+    let tc = c.get("text_config").unwrap_or(c);
+    let missing: Vec<&str> = QWEN4_EXP_CONFIG_MARKERS
+        .iter()
+        .copied()
+        .filter(|k| tc.get(*k).is_none_or(|v| v.is_null()))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "qwen4 checkpoint lacks the qwen4_exp config keys {missing:?}: its block is \
+             not the Qwen3.8-Flash-Next (qwen4_exp) layout, the only Qwen4-family layout \
+             the converter maps — converting it would misread the block."
+        );
+    }
+    let experts = tc.get("num_experts").and_then(|v| v.as_u64()).unwrap_or(0);
+    if experts == 0 {
+        anyhow::bail!(
+            "qwen4 checkpoint has no routed experts (num_experts absent or 0): the \
+             qwen4_exp model is the MoE block (routed experts plus the gated shared \
+             expert), so a dense Qwen4 variant is not supported yet."
+        );
+    }
+    Ok(())
+}
+
+impl crate::HfMapper for Qwen4HfMapper {
+    fn canonical_arch(&self) -> &'static str {
+        Qwen4ExpHfMapper.canonical_arch()
+    }
+    fn norm_shift(&self, canonical: &str) -> f32 {
+        Qwen4ExpHfMapper.norm_shift(canonical)
+    }
+    fn mlx_norm_shift(&self, canonical: &str) -> f32 {
+        Qwen4ExpHfMapper.mlx_norm_shift(canonical)
+    }
+    fn config_from_hf(&self, c: &serde_json::Value) -> Result<crate::ArchConfig> {
+        qwen4_check_config(c)?;
+        Qwen4ExpHfMapper.config_from_hf(c)
+    }
+    fn tensor_class(&self, canonical: &str, shape: &[u64]) -> TensorClass {
+        Qwen4ExpHfMapper.tensor_class(canonical, shape)
+    }
+    fn fold_groups(&self, tensors: &[(String, Vec<u64>)], cfg: &ArchConfig) -> Vec<FoldGroup> {
+        Qwen4ExpHfMapper.fold_groups(tensors, cfg)
+    }
+}
+
 /// Which blocks a Qwen family has, for the shared declaration below.
 #[derive(Copy, Clone)]
 pub struct QwenBlocks {
