@@ -1,6 +1,6 @@
 {
   "name": "@baseRT/node",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "private": true,
   "description": "Node.js bindings for BaseRT — LLM inference engine for Apple Silicon (Metal)",
   "main": "dist/index.js",

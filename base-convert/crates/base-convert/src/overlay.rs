@@ -354,6 +354,12 @@ pub(crate) fn parse_overlay_spec(spec: &serde_json::Value) -> Result<Vec<Overlay
         }
         let dtype: TensorDtype =
             serde_json::from_value(dtype_json).with_context(|| format!("spec: {name}: dtype"))?;
+        if matches!(dtype, TensorDtype::Mxfp8 | TensorDtype::Fp8E4m3) {
+            bail!(
+                "spec: {name}: {dtype:?} is a vendor format, stored only as a checkpoint ships it \
+                 (`convert --store original`); an overlay cannot pack it"
+            );
+        }
         if let Some(values) = obj.get("values") {
             if !matches!(dtype, TensorDtype::F16 | TensorDtype::Bf16) {
                 bail!(
@@ -647,6 +653,7 @@ pub(crate) fn emit_values(
             .to_string(),
         ),
         awq_alpha: None,
+        block: None,
     };
     Ok((entry, bytes.to_vec()))
 }
@@ -779,6 +786,7 @@ pub(crate) fn emit_gptq_codes(
         source_ggml_type: None,
         algo: Some("gptq".to_string()),
         awq_alpha: None,
+        block: None,
     };
     entry.length = data.len() as u64;
     Ok((entry, data))
@@ -933,6 +941,8 @@ fn overlay_context(
         direct_write: false,
         imatrix: false,
         overlay: Some(plan),
+        store: crate::StorePolicy::default(),
+        activations: None,
     })
 }
 
@@ -1487,6 +1497,12 @@ pub(crate) fn dequant_entry(entry: &TensorEntry, bytes: &[u8]) -> Result<Vec<f32
             scale_dtype: entry.scale_dtype.unwrap_or(base_format::ScaleDtype::F16),
         };
         return Ok(base_quant::unpack_rtn(&packed, n, cfg));
+    }
+    // The vendor formats a `--store original` bundle carries: their exact
+    // f32 values (nvfp4 `(e2m1 * e4m3) * global`, mxfp8 `e4m3 * 2^(s-127)`,
+    // fp8 `e4m3 * scale[r/bo][c/bi]`; base_format::vendor).
+    if let Some(r) = base_format::vendor::decode_entry(entry, bytes) {
+        return r.map_err(|e| anyhow::anyhow!(e));
     }
     Ok(match entry.dtype {
         TensorDtype::F16 => bytes

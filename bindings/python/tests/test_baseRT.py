@@ -78,6 +78,7 @@ class TestBaseRTModelConfig:
             "q_lora_rank",          # GLM 5.2 / glm-dsa
             "rope_yarn_beta_fast",  # gpt-oss
             "hc_count",             # Qwen3.8-Flash-Next (qwen4_exp)
+            "ink_loop_start",       # Inkling 2 Mini
         ]
         indices = [names.index(f) for f in block_order]
         assert indices == sorted(indices)
@@ -86,7 +87,7 @@ class TestBaseRTModelConfig:
         # Keep this in sync with include/baseRT/types.h. The runtime ABI-size
         # assertion below catches layout drift; this count catches accidental
         # omission of same-sized fields from the ctypes mirror.
-        assert len(BaseRTModelConfig._fields_) == 149
+        assert len(BaseRTModelConfig._fields_) == 165  # 149 + the 16 Inkling 2 fields
 
     def test_qwen4_exp_tail_layout(self):
         # The qwen4_exp block is the first with a uint64_t member: it starts
@@ -100,6 +101,13 @@ class TestBaseRTModelConfig:
         assert BaseRTModelConfig._q4_pad.offset == 2104
         assert BaseRTModelConfig.ngram_mult.offset == 2112
         assert ctypes.alignment(BaseRTModelConfig) == 8
+
+    def test_inkling2_tail_layout(self):
+        # The Inkling 2 block starts where the qwen4_exp block ended (2144):
+        # 16 four-byte fields, the struct stays 8-byte aligned at 2208.
+        assert BaseRTModelConfig.ink_loop_start.offset == 2144
+        assert BaseRTModelConfig.ink_log_alpha.offset == 2176
+        assert BaseRTModelConfig.ink_embed_rows.offset == 2204
 
     def test_architecture_field_is_char_array(self):
         # architecture should be a fixed 32-byte char array
@@ -637,7 +645,7 @@ class TestStructSizes:
         # Exact sizeof(BaseRTModelConfig) from include/baseRT/types.h; the
         # library cross-check happens at import via baseRT_model_config_sizeof.
         # Must match the Rust mirror test (bindings/rust/baseRT-sys).
-        assert ctypes.sizeof(BaseRTModelConfig) == 2144
+        assert ctypes.sizeof(BaseRTModelConfig) == 2208
 
     def test_sampling_config_size(self):
         size = ctypes.sizeof(BaseRTSamplingConfig)

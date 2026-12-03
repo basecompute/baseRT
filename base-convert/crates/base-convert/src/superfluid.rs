@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 /// <https://github.com/basecompute/superfluid/releases>: installed instead
 /// of the newest when the release listing cannot be read or names no release
 /// for this engine, and the release a `$BASERT_SUPERFLUID_SOURCE` holds.
-pub const RELEASE: &str = "v0.2.2";
+pub const RELEASE: &str = "v0.2.3";
 
 /// `BASERT_ABI_VERSION` of the engine shipped beside this basert, which a
 /// superfluid release names when it serves it (`superfluid-basert-abi-<N>.txt`).

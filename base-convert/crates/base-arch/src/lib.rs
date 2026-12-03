@@ -12,6 +12,7 @@ pub mod dflash;
 pub mod gemma;
 pub mod glm;
 pub mod gpt_oss;
+pub mod inkling2;
 pub mod llama;
 pub mod muse_glimmer;
 pub mod nemotron;
@@ -214,6 +215,23 @@ pub trait HfMapper: Sync {
         None
     }
 
+    /// A lossless reordering of the rows of a SOURCE tensor (the second-to-
+    /// last axis, per expert of a stack) that the architecture's layout
+    /// needs, e.g. `RowPermutation::InterleaveRows` to de-interleave a gate/up
+    /// stack shipped with its gate and up rows alternating (transformers'
+    /// `Interleave(dim=1)`). The converter applies it to the values of a
+    /// dense tensor and to whole rows of codes and scales of a vendor tensor
+    /// stored `original`, and records it in provenance (`transform`).
+    /// `name` is the source tensor's name, `shape` its logical shape.
+    /// Default: none.
+    fn row_permutation(
+        &self,
+        _name: &str,
+        _shape: &[u64],
+    ) -> Option<base_format::vendor::RowPermutation> {
+        None
+    }
+
     /// The §4.8 class of a canonical main-bundle tensor — how the engine
     /// reads it ([`decl::TensorClass`]). The mapper is the only source of
     /// it: `basert inventory` reports it, the convert path routes the
@@ -288,6 +306,7 @@ pub fn declaring_mapper(canonical_arch: &str) -> Option<&'static dyn HfMapper> {
         "glm_dsa" => &glm::GlmDsaMapper,
         "muse_glimmer" => &muse_glimmer::MuseGlimmerHfMapper,
         "gpt_oss" => &gpt_oss::GptOssHfMapper,
+        "inkling2_loop" => &inkling2::Inkling2LoopHfMapper,
         "nomic-bert" => &bert::NomicBertHfMapper,
         "whisper" => &whisper::WhisperHfMapper,
         "dflash" => &dflash::DflashHfMapper,
@@ -374,6 +393,11 @@ pub fn hf_mapper_for_model_type(model_type: &str) -> Option<&'static dyn HfMappe
         "glm_moe_dsa" => Some(&glm::GlmDsaMapper),
         // OpenAI gpt-oss (MXFP4 MoE, attention sinks, YaRN, alternating SWA).
         "gpt_oss" => Some(&gpt_oss::GptOssHfMapper),
+        // Inkling 2 Mini (Thinking Machines): the looped MoE decoder with
+        // attention residuals. The multimodal wrapper is `inkling2_loop`
+        // (`Inkling2LoopForConditionalGeneration`) with the text tower under
+        // `text_config.model_type = inkling2_loop_text`.
+        "inkling2_loop" | "inkling2_loop_text" => Some(&inkling2::Inkling2LoopHfMapper),
         _ => None,
     }
 }
@@ -410,6 +434,8 @@ pub const SUPPORTED_HF_MODEL_TYPES: &[&str] = &[
     "whisper",
     "glm_moe_dsa",
     "gpt_oss",
+    "inkling2_loop",
+    "inkling2_loop_text",
 ];
 
 pub trait GgufMapper: Sync {

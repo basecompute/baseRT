@@ -64,7 +64,7 @@ extern "C" {
 
 #define BASERT_VERSION_MAJOR 0
 #define BASERT_VERSION_MINOR 5
-#define BASERT_VERSION_PATCH 6
+#define BASERT_VERSION_PATCH 7
 
 /// Compile-time version, packed as `(MAJOR<<16) | (MINOR<<8) | PATCH`.
 /// Useful for `#if BASERT_VERSION >= 0x000200` feature checks.
@@ -1619,6 +1619,12 @@ const char *baseRT_lora_id(baseRT_model_t model);
 /// — the caller must then prefill the entire prompt again. Use
 /// `baseRT_try_rollback` to detect what happened, or to resume from a
 /// snapshot that sits before the requested position.
+/// Gemma 4 on a windowed KV pool (paged KV, or a long-context load that
+/// took the pool — `baseRT_capabilities` reports BASERT_CAP_PAGED_KV) keeps
+/// its sliding-window layers' last window only: a rollback lands exactly
+/// within the last advance and at the windows still retained (the last
+/// turns' prompt and reply ends); anything deeper resets to 0 the same way.
+/// `baseRT_get_position` afterwards says which.
 void baseRT_rollback(baseRT_model_t model, int to_position);
 
 /// Rollback that reports the position actually achieved. Non-hybrid
@@ -1684,6 +1690,15 @@ int baseRT_gdn_snapshot_load(baseRT_model_t model, const uint8_t *blob, int len)
 ///     sequence's KV length and prefills the suffix), or -1 on a mismatch.
 int baseRT_sequence_gdn_capture(baseRT_sequence_t seq, uint8_t *out, int cap);
 int baseRT_sequence_gdn_restore(baseRT_sequence_t seq, const uint8_t *blob, int len);
+
+/// Sliding-window resume points (Gemma 4 on a windowed paged pool, which
+/// keeps each sequence's sliding-window K / V for its last window only): the
+/// positions where this sequence's window is retained as its prefill passes
+/// them, so a later prefix-cache hit can resume there — typically the
+/// prompt's last whole-block boundary. Replaces any earlier list. A no-op
+/// (BASERT_OK) on a pool that is not windowed. The published end of a
+/// sequence (baseRT_prefix_insert) is retained without this.
+int baseRT_sequence_window_retain_at(baseRT_sequence_t seq, const int *positions, int n);
 
 /// Generate tokens continuing from current KV cache state (no reset).
 /// Use for multi-turn chat: prefill new tokens only, then decode.

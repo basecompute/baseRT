@@ -15,6 +15,7 @@ use base_hub::parts::{self, Artifact, Grouped};
 use base_hub::registry::{
     CatalogRegistry, MergedRegistry, ModelEntry, ModelRef, Registry, SourceKind,
 };
+use base_hub::scan::{size_name, size_tag, SIZE_NAMES};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -79,23 +80,8 @@ fn is_quant_tag(tag: &str) -> bool {
     )
 }
 
-/// The sizes a release names its `.base` files by instead of a quant (the
-/// BaseQuant repos' `-XS`/`-Small`/`-Medium`/`-Large`/`-XL`), smallest first.
-const SIZE_NAMES: [&str; 5] = ["xs", "small", "medium", "large", "xl"];
-
 /// The size a pull takes from such a release when nothing names one.
 const DEFAULT_SIZE: &str = "medium";
-
-/// The size `name` spells, case aside (`Medium` → `medium`).
-fn size_name(name: &str) -> Option<&'static str> {
-    let n = name.to_ascii_lowercase();
-    SIZE_NAMES.iter().copied().find(|s| *s == n)
-}
-
-/// The size a `.base` is named by (`Foo-Medium.base` → `medium`), if any.
-fn size_tag(file: &str) -> Option<&'static str> {
-    size_name(&quant_tag(&base_file_stem(file)))
-}
 
 /// The sizes a repo's `.base` files come in, smallest first, or None when
 /// none is named by size.
@@ -1590,6 +1576,13 @@ fn pull_hf_repo(
     if args.dry_run {
         let want = quant_token(args);
         let artifact = select_base_file(&base_files, &want)?;
+        refuse_metal_only(
+            fetcher,
+            repo,
+            revision,
+            artifact,
+            CatalogRegistry::client_backend(),
+        )?;
         println!(
             "plan: pull {} from {repo}@{revision} → {id} [{}] (no conversion)",
             artifact.name,
@@ -1774,6 +1767,13 @@ fn pull_named_file(
         return Ok(());
     }
     if args.dry_run {
+        refuse_metal_only(
+            fetcher,
+            &repo,
+            &revision,
+            artifact,
+            CatalogRegistry::client_backend(),
+        )?;
         println!(
             "plan: pull {} from {repo}@{revision} → {id} [{variant}] (no conversion)",
             artifact.name
@@ -1978,6 +1978,49 @@ fn pull_catalog(root: &Path, r: &ModelRef, fetcher: &dyn Fetcher) -> Result<()> 
     Ok(())
 }
 
+/// Refuse a `.base` this client's backend cannot load, before any of it is
+/// downloaded: one whose weights have kernels only on Metal
+/// ([`base_hub::gen::metal_only_reason`]: the BaseQuant-V1 bundles' GGUF
+/// super-blocks, affine q2 / q3 / q5) asked for by a CUDA or ROCm client.
+/// Their headers read `target_backend: metal` like every portable bundle, and
+/// a repo with no catalog row has no `backend` to refuse on, so without this
+/// the client finds out at load, after the download (140 GB for
+/// Qwen3.8-Flash-Next-BaseQuant-V1). Costs a ranged read of the header (a few
+/// MB) off Metal only. A header that cannot be read is said and passed: the
+/// engine's own check at load still stands.
+fn refuse_metal_only(
+    fetcher: &dyn Fetcher,
+    repo: &str,
+    revision: &str,
+    artifact: &Artifact,
+    client_backend: &str,
+) -> Result<()> {
+    if client_backend == "metal" {
+        return Ok(());
+    }
+    // A split bundle's header is at the front of its first part.
+    let first = artifact.parts.first().unwrap_or(&artifact.name);
+    let header = match base_hub::scan::read_remote_header(fetcher, repo, revision, first) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!(
+                "  note: could not read {}'s header to check it loads on {client_backend} ({e:#}); \
+                 pulling it anyway",
+                artifact.name
+            );
+            return Ok(());
+        }
+    };
+    if let Some(why) = base_hub::gen::metal_only_reason(&header) {
+        bail!(
+            "{} loads only on Metal ({why}); this client runs {client_backend}, so it was not \
+             downloaded",
+            artifact.name
+        );
+    }
+    Ok(())
+}
+
 /// Fast path for any HF repo that already hosts pre-converted `.base`
 /// artifacts (the basecompute org, or anyone's): download the one matching
 /// the requested quant directly, no local conversion. This is what makes
@@ -2013,6 +2056,13 @@ fn pull_base_direct(
     };
     eprintln!("  variant: {variant}");
     eprintln!("  file:    {file}");
+    refuse_metal_only(
+        fetcher,
+        repo,
+        revision,
+        artifact,
+        CatalogRegistry::client_backend(),
+    )?;
 
     let vdir = cache::variant_dir(root, id, &variant)?;
     std::fs::create_dir_all(&vdir)?;
@@ -2165,6 +2215,8 @@ fn pull_and_convert(
         validate: false,
         direct_write: false,
         imatrix: false,
+        store: "dense".to_string(),
+        activations: None,
     };
     crate::cmd_convert(conv).with_context(|| format!("converting {repo}"))?;
 
@@ -2515,6 +2567,10 @@ pub fn cmd_catalog_scan(org: String, out: Option<PathBuf>, dry_run: bool) -> Res
     );
     for (what, why) in &report.skipped {
         eprintln!("  SKIPPED {what}: {why}");
+    }
+    // Not a fault: a release in sizes resolves from the Hub's listing.
+    for what in &report.sized {
+        eprintln!("  sized, no row (pulled by size from the listing): {what}");
     }
 
     let before: std::collections::BTreeSet<_> = known
@@ -3181,6 +3237,100 @@ mod tests {
         assert_eq!(files, ["m-Medium.base", "m-Small.base"]);
         // and a quant never reaches one by its bits
         assert!(installed_best_variant(&reg, "basecompute/m", "default-q4").is_none());
+    }
+
+    /// Serves `.base` headers by ranged reads, and refuses any download.
+    struct Headers(Vec<(&'static str, Vec<u8>)>);
+
+    impl Fetcher for Headers {
+        fn get_file(&self, _: &str, _: &str, f: &str) -> Result<PathBuf> {
+            bail!("no download expected ({f})")
+        }
+        fn list_files(&self, _: &str, _: &str) -> Result<Vec<String>> {
+            Ok(self.0.iter().map(|(n, _)| n.to_string()).collect())
+        }
+        fn read_range(
+            &self,
+            _: &str,
+            _: &str,
+            f: &str,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<u8>> {
+            let (_, bytes) = self
+                .0
+                .iter()
+                .find(|(n, _)| *n == f)
+                .with_context(|| format!("no {f}"))?;
+            let end = (range.end as usize).min(bytes.len());
+            Ok(bytes[(range.start as usize).min(end)..end].to_vec())
+        }
+    }
+
+    /// The front of a `.base` whose one tensor is `tensor` (a JSON object).
+    fn base_front(tensor: &str) -> Vec<u8> {
+        let json = format!(
+            r#"{{"schema":1,"arch":"qwen35","quant_scheme":"base_q4","min_hw":"apple_m1",
+                "created":"0","baserT_version":"0.5.7",
+                "source":{{"format":"hf_safetensors","sha256":"","filename":"m"}},
+                "tokenizer":{{}},"config":{{}},"target_backend":"metal","tensors":[{tensor}]}}"#
+        );
+        let mut v = b"BASE".to_vec();
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        v.extend_from_slice(json.as_bytes());
+        v
+    }
+
+    /// A CUDA or ROCm client refuses a bundle whose weights load only on
+    /// Metal (the BaseQuant-V1 k-quants) from its header, before the
+    /// download; a portable bundle, a Metal client and an unreadable header
+    /// all go ahead.
+    #[test]
+    fn a_metal_only_bundle_is_refused_off_metal_before_the_download() {
+        let kquant = r#"{"name":"lm_head.weight","dtype":"base_q4","shape":[256,256],"offset":0,
+            "length":34816,"group_size":256,"layout":"gguf_super","source_ggml_type":23}"#;
+        let affine = r#"{"name":"w","dtype":"base_q4","shape":[256,256],"offset":0,"length":32768,
+            "scale_offset":32768,"scale_length":2048,"bias_offset":34816,"bias_length":2048,"group_size":64}"#;
+        let f = Headers(vec![
+            ("m-Medium.base", base_front(kquant)),
+            ("m-Q4.base", base_front(affine)),
+            ("parts/big.base.part-000", base_front(kquant)),
+            ("m-Junk.base", b"not a bundle".to_vec()),
+        ]);
+        let whole = |n: &str| Artifact::whole(n);
+        for backend in ["cuda", "rocm"] {
+            let err = refuse_metal_only(&f, "o/m", "main", &whole("m-Medium.base"), backend)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("m-Medium.base loads only on Metal")
+                    && err.contains("GGUF super-blocks of ggml type 23")
+                    && err.contains(&format!("this client runs {backend}"))
+                    && err.contains("not downloaded"),
+                "{err}"
+            );
+        }
+        // a split bundle: its header is read from its first part
+        let split = Artifact {
+            name: "parts/big.base".into(),
+            parts: vec![
+                "parts/big.base.part-000".into(),
+                "parts/big.base.part-001".into(),
+            ],
+        };
+        assert!(refuse_metal_only(&f, "o/m", "main", &split, "cuda").is_err());
+        refuse_metal_only(&f, "o/m", "main", &whole("m-Q4.base"), "cuda").unwrap();
+        refuse_metal_only(&f, "o/m", "main", &whole("m-Medium.base"), "metal").unwrap();
+        refuse_metal_only(&f, "o/m", "main", &whole("m-Junk.base"), "cuda").unwrap();
+        // a Metal client reads nothing at all
+        refuse_metal_only(
+            &Listing(vec![]),
+            "o/m",
+            "main",
+            &whole("m-Medium.base"),
+            "metal",
+        )
+        .unwrap();
     }
 
     fn plain(id: &str) -> PullArgs {

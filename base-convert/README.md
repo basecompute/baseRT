@@ -105,12 +105,56 @@ leaves a daily line naming the release; `BASERT_NO_UPDATE=1` or `--no-update`
 ## Converter subcommands
 
 ```
-basert convert  <path> --target base-q4 -o <out.base>
+basert convert  <path> --target base-q4 -o <out.base> [--store <policy>] [--activations <json|@file>]
+basert formats  --json                            # what --store can store, per vendor format (static)
 basert inspect  <path> [--verify-checksums]       # dump header + tensor inventory
 basert keygen   --out <dir> [--name <name>]       # ed25519 keypair (<name>.secret, <name>.pub)
 basert sign     <bundle> --key <secret> -o <out>  # writes a signed copy
 basert verify   <bundle> --pubkey <pub>           # exits non-zero on a tampered or wrongly signed file; 0 on an unsigned one
 ```
+
+### Vendor-quantized checkpoints: `--store`
+
+An HF checkpoint may ship tensors vendor-quantized — `fp8` (e4m3 with a
+block `weight_scale_inv` or a one-value `weight_scale`), `nvfp4` (ModelOpt
+`weight_scale` + `weight_scale_2` [+ `input_scale`], or the stacked
+`_scale` / `_amax` / `_outer_scale_denominator` form) or `mxfp8` (e4m3 with
+a ue8m0 `_scale` per row and 32 columns). The reader recognises each per
+tensor; `--store` alone decides how it lands in the bundle:
+
+```
+--store dense                      # default: decode exactly, in the format's own
+                                   # order, to f32; then the target (under
+                                   # --target bf16: f16 if every value is f16-exact,
+                                   # else f32)
+--store original                   # transplant every vendor tensor as shipped:
+                                   # fp8 → fp8_e4m3, nvfp4 → nvfp4, mxfp8 → mxfp8
+--store original:nvfp4,mxfp8       # the listed formats original, the rest dense
+```
+
+`original` is about memory, not disk: the runtime keeps such a tensor
+resident as stored and never decodes it, so only a kernel that knows the
+format reads it (CUDA's nvfp4 kernels, or a model kernel). On a backend
+without one — Metal for all three formats today — the shared GEMV / GEMM /
+expert / embedding helpers refuse the tensor by name and the load fails.
+`baseRT_quant_caps` lists the dtypes the loader loads (`loadable`). Use
+`dense` for a model whose kernels are the shared ones.
+
+bf16 / f16 / f32 tensors are the same under every policy. A policy (or a
+tensor) the converter cannot honour exits 1 with a message starting
+`store:` — e.g. an unknown format, an `original` tensor the converter splits
+or re-cuts, or an fp8 tensor whose row permutation would move a row out of
+its scale block (a per-tensor scale, or blocks a head never straddles, keep
+the llama rope reorder lossless: the codes move, the scales stay). The provenance of every vendor tensor records `source_format`,
+`flavour` (nvfp4), `store`, `transplanted`, `src` (every checkpoint tensor
+consumed: codes, scales, `_scale_2`, `_amax`, `_denominator`, `input_scale`)
+`transform: "interleave_rows"` when the mapper's row permutation
+(`HfMapper::row_permutation`) applied, and `permuted` with `rope_heads` (the
+head count, so a verifier re-derives the reorder) for rope-permuted q / k. `--activations` records the declared
+activation quantization as the header's `activations` (inline JSON or
+`@file`; `null` records none). The `.base` layouts are in `FORMAT.md`
+(*Vendor formats*); `basert formats --json` prints, per format, whether
+`dense` decodes it and the dtype `original` writes.
 
 Probe tooling for HF checkpoints (per-tensor quant search; everything is
 mapped to the same canonical names `convert` uses — see `basert inventory`):
@@ -153,6 +197,8 @@ basert fakequant  <hf-dir> --tensor <canonical> --dtype base_q4 --group-size 64 
   base; an overlay tensor the base lacks is an error. Records
   `provenance.merge = {base, overlays, replaced}`; a signature on the base
   is dropped (re-sign the result).
+* `merge` and `fakequant --bundle` read `nvfp4` / `mxfp8` / `fp8_e4m3`
+  entries too (fakequant writes their exact decode).
 * `fakequant` writes `unpack(pack(w))` of one canonical tensor as raw
   little-endian f32 (row-major, no header) after the converter's value
   hooks, and prints `{"shape": [N, K], "elements": n}` on stdout — the

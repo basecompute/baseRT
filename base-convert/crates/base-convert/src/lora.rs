@@ -391,6 +391,7 @@ pub fn cmd_convert_lora(args: ConvertLoraArgs) -> Result<()> {
         // A LoRA adapter carries its own f16 A/B pairs verbatim from the PEFT
         // checkpoint; there is no source-tensor transplant to record.
         provenance: None,
+        activations: None,
         sig: None,
     };
     let mut w = base_format::BaseWriter::create(&out, header)?;
@@ -424,6 +425,7 @@ pub fn cmd_convert_lora(args: ConvertLoraArgs) -> Result<()> {
                     source_ggml_type: None,
                     algo: None,
                     awq_alpha: None,
+                    block: None,
                 },
                 data: f32s_to_f16_bytes(data),
             });

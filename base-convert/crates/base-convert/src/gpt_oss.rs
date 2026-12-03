@@ -115,6 +115,7 @@ fn entry(name: &str, dtype: TensorDtype, shape: Vec<u64>, len: u64, hot: bool) -
         source_ggml_type: None,
         algo: None,
         awq_alpha: None,
+        block: None,
     }
 }
 
@@ -367,6 +368,7 @@ pub(crate) fn convert_gpt_oss(
         calibration: None,
         sig: None,
         provenance: None, // filled below via the writer's header
+        activations: None,
     };
 
     // ── tensor plan ──────────────────────────────────────────────────

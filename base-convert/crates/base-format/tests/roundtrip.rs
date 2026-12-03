@@ -35,6 +35,7 @@ fn make_header() -> Header {
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: None,
         sig: None,
     }
 }
@@ -63,6 +64,7 @@ fn entry(name: &str, shape: Vec<u64>) -> TensorEntry {
         source_ggml_type: None,
         algo: None,
         awq_alpha: None,
+        block: None,
     }
 }
 

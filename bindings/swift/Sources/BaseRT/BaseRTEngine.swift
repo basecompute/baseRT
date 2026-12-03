@@ -148,9 +148,17 @@ extension BaseRTModel {
     // MARK: KV-cache state
 
     /// Truncate the KV cache to `toPosition` tokens (drop everything after).
+    /// Returns the length the cache now has: `toPosition`, or 0 when the model
+    /// cannot resume there (a hybrid without a snapshot at that position, or
+    /// Gemma 4 past the sliding-window rows its windowed pool still holds) —
+    /// then prefill the whole prompt again.
     /// - Throws: `BaseRTError.reentrantModelCall` if called from within a callback.
-    public func rollback(toPosition: Int) throws {
-        try withHandleLock { baseRT_rollback(handle, Int32(toPosition)) }
+    @discardableResult
+    public func rollback(toPosition: Int) throws -> Int {
+        try withHandleLock {
+            baseRT_rollback(handle, Int32(toPosition))
+            return Int(baseRT_get_position(handle))
+        }
     }
 
     /// Persist the current KV-cache state to `path`. Returns 0 on success.

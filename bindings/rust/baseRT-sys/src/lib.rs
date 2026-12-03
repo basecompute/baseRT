@@ -19,8 +19,9 @@ pub type baseRT_model_t = *mut c_void;
 /// that. New fields in C are appended at the end (`#[repr(C)]` keeps offsets).
 /// Prefer `baseRT_get_config_into` with `size_of::<BaseRTModelConfig>()`: the
 /// library then writes exactly that many bytes whatever its own struct size.
-/// Since the qwen4_exp block (`ngram_mult: [u64; 4]`) the struct is 2144 bytes
-/// with 8-byte alignment; the layout tests below pin that.
+/// Since the qwen4_exp block (`ngram_mult: [u64; 4]`) the struct is 8-byte
+/// aligned; with the Inkling 2 block appended after it, 2208 bytes. The layout
+/// tests below pin that.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BaseRTModelConfig {
@@ -195,6 +196,23 @@ pub struct BaseRTModelConfig {
     pub _q4_pad: u32,
     /// The first 8-byte member: repr(C) pads to 2112 before it, as C does.
     pub ngram_mult: [u64; 4],
+    // Inkling 2 Mini (inkling2_loop; 0 = not applicable).
+    pub ink_loop_start: u32,
+    pub ink_loop_end: u32,
+    pub ink_loop_passes: u32,
+    pub ink_gate_rank: u32,
+    pub ink_block_layers: u32,
+    pub ink_d_rel: u32,
+    pub ink_rel_extent: u32,
+    pub ink_log_floor: u32,
+    pub ink_log_alpha: f32,
+    pub ink_qk_clip: f32,
+    pub ink_rel_clip: f32,
+    pub ink_gate_softcap: f32,
+    pub ink_up_softcap: f32,
+    pub ink_route_scale: f32,
+    pub ink_conv_kernel: u32,
+    pub ink_embed_rows: u32,
 }
 
 /// Transcription result statistics.
@@ -780,6 +798,7 @@ extern "C" {
 
     pub fn baseRT_gdn_snapshot_size(model: baseRT_model_t) -> c_int;
     pub fn baseRT_sequence_gdn_capture(seq: baseRT_sequence_t, out: *mut u8, cap: c_int) -> c_int;
+    pub fn baseRT_sequence_window_retain_at(seq: baseRT_sequence_t, positions: *const c_int, n: c_int) -> c_int;
     pub fn baseRT_sequence_gdn_restore(
         seq: baseRT_sequence_t,
         blob: *const u8,
@@ -808,8 +827,9 @@ mod tests {
             mem::size_of::<BaseRTModelConfig>()
         );
         // 1792 before the qwen4_exp block, which appended 352 bytes
-        // (18 fields including the `[u64; 4]` and 4 bytes of tail padding).
-        assert_eq!(mem::size_of::<BaseRTModelConfig>(), 2144);
+        // (18 fields including the `[u64; 4]` and 4 bytes of tail padding);
+        // the Inkling 2 block appended 64 more (16 four-byte fields).
+        assert_eq!(mem::size_of::<BaseRTModelConfig>(), 2208);
     }
 
     #[test]
@@ -952,6 +972,10 @@ mod tests {
         assert_eq!(&base.indexer_n_heads as *const _ as usize - base_ptr, 2088);
         assert_eq!(&base._q4_pad as *const _ as usize - base_ptr, 2104);
         assert_eq!(&base.ngram_mult as *const _ as usize - base_ptr, 2112);
+        // Inkling 2 block: starts where the qwen4_exp block ended.
+        assert_eq!(&base.ink_loop_start as *const _ as usize - base_ptr, 2144);
+        assert_eq!(&base.ink_log_alpha as *const _ as usize - base_ptr, 2176);
+        assert_eq!(&base.ink_embed_rows as *const _ as usize - base_ptr, 2204);
     }
 
     #[test]

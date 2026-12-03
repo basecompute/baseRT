@@ -46,6 +46,7 @@ fn header(provenance: Option<serde_json::Value>) -> Header {
         speculator: None,
         calibration: None,
         provenance,
+        activations: None,
         sig: None,
     }
 }
@@ -74,6 +75,7 @@ fn entry(name: &str, dtype: TensorDtype, shape: Vec<u64>) -> TensorEntry {
         source_ggml_type: None,
         algo: None,
         awq_alpha: None,
+        block: None,
     }
 }
 

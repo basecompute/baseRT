@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-__version__ = "0.5.6"
+__version__ = "0.5.7"
 
 # ---------------------------------------------------------------------------
 # Library loading
@@ -275,8 +275,25 @@ class BaseRTModelConfig(ctypes.Structure):
         ("indexer_budget", ctypes.c_uint32),
         ("indexer_compress", ctypes.c_uint32),
         ("_q4_pad", ctypes.c_uint32),
-        # uint64_t: the struct is 8-byte aligned from here on (2144 bytes).
+        # uint64_t: the struct is 8-byte aligned from here on.
         ("ngram_mult", ctypes.c_uint64 * 4),
+        # Inkling 2 Mini (inkling2_loop; 0 = not applicable): 2144 -> 2208 bytes.
+        ("ink_loop_start", ctypes.c_uint32),
+        ("ink_loop_end", ctypes.c_uint32),
+        ("ink_loop_passes", ctypes.c_uint32),
+        ("ink_gate_rank", ctypes.c_uint32),
+        ("ink_block_layers", ctypes.c_uint32),
+        ("ink_d_rel", ctypes.c_uint32),
+        ("ink_rel_extent", ctypes.c_uint32),
+        ("ink_log_floor", ctypes.c_uint32),
+        ("ink_log_alpha", ctypes.c_float),
+        ("ink_qk_clip", ctypes.c_float),
+        ("ink_rel_clip", ctypes.c_float),
+        ("ink_gate_softcap", ctypes.c_float),
+        ("ink_up_softcap", ctypes.c_float),
+        ("ink_route_scale", ctypes.c_float),
+        ("ink_conv_kernel", ctypes.c_uint32),
+        ("ink_embed_rows", ctypes.c_uint32),
     ]
 
 

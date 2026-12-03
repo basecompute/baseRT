@@ -81,6 +81,7 @@ fn make_header() -> Header {
         speculator: None,
         calibration: None,
         provenance: None,
+        activations: None,
         sig: None,
     }
 }
@@ -114,6 +115,7 @@ fn make_entry(
         source_ggml_type: None,
         algo: None,
         awq_alpha: None,
+        block: None,
     }
 }
 

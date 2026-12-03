@@ -348,6 +348,19 @@ pub enum TensorDtype {
     Mxfp4,
     #[serde(rename = "nvfp4")]
     Nvfp4,
+    /// OCP MXFP8 as shipped by a vendor checkpoint: e4m3 codes, one byte
+    /// each, with one ue8m0 scale byte per (row, 32 columns) in the entry's
+    /// scale region (`group_size` 32, `scale_dtype` e8m0); no bias region.
+    /// Value: `f32(e4m3) * 2^(scale - 127)` (see `vendor::decode_entry`).
+    #[serde(rename = "mxfp8")]
+    Mxfp8,
+    /// Block / per-tensor FP8 as shipped by a vendor checkpoint: e4m3
+    /// codes, one byte each, with f32 scales over a `[bo, bi]` block grid
+    /// (the entry's `block`), row-major `ceil(N/bo) x ceil(K/bi)`, in the
+    /// scale region (per tensor: one value, `block` = `[N, K]`); no bias
+    /// region. Value: `f32(e4m3) * scale[r/bo][c/bi]`.
+    #[serde(rename = "fp8_e4m3")]
+    Fp8E4m3,
 }
 
 impl TensorDtype {
@@ -361,6 +374,7 @@ impl TensorDtype {
             TensorDtype::BaseQ6 => Some(6),
             TensorDtype::BaseQ8 => Some(8),
             TensorDtype::Mxfp4 | TensorDtype::Nvfp4 => Some(4),
+            TensorDtype::Mxfp8 | TensorDtype::Fp8E4m3 => Some(8),
             TensorDtype::Bf16 | TensorDtype::F16 => Some(16),
             TensorDtype::F32 => Some(32),
         }
@@ -378,6 +392,18 @@ impl TensorDtype {
                 | TensorDtype::BaseQ8
                 | TensorDtype::Mxfp4
                 | TensorDtype::Nvfp4
+                | TensorDtype::Mxfp8
+                | TensorDtype::Fp8E4m3
+        )
+    }
+
+    /// The vendor formats a checkpoint ships and `--store original`
+    /// transplants: their entries carry the format's own scales (and, for
+    /// nvfp4, global pairs) in the scale / bias regions, never re-derived.
+    pub fn is_vendor_packed(self) -> bool {
+        matches!(
+            self,
+            TensorDtype::Nvfp4 | TensorDtype::Mxfp8 | TensorDtype::Fp8E4m3
         )
     }
 
@@ -390,6 +416,7 @@ impl TensorDtype {
             TensorDtype::BaseQ8 => Some(128),
             TensorDtype::Mxfp4 => Some(32),
             TensorDtype::Nvfp4 => Some(16),
+            TensorDtype::Mxfp8 => Some(32),
             _ => None,
         }
     }
@@ -479,6 +506,11 @@ pub struct TensorEntry {
     /// AWQ alpha chosen for this tensor's fold group (algo = "awq").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awq_alpha: Option<f32>,
+    /// `fp8_e4m3` only: the `[bo, bi]` scale block (rows, columns) of the
+    /// scale grid in the scale region; `[N, K]` for a per-tensor scale.
+    /// Absent on every other dtype (and on bundles written before it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<[u32; 2]>,
 }
 
 fn is_default_region(r: &ComputeRegion) -> bool {
@@ -584,6 +616,11 @@ pub struct TensorProvenance {
     /// Rows were reordered (HF split-half rotary -> interleaved).
     #[serde(default, skip_serializing_if = "is_false")]
     pub permuted: bool,
+    /// The head count of that reordering (per head of `rows / heads` rows:
+    /// `out[h*HD + 2j + k] = in[h*HD + k*HD/2 + j]`), so a verifier can
+    /// re-derive it instead of skipping the comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_heads: Option<u32>,
     /// `[row_offset, row_count]` slice of the source tensor (fused
     /// qkv_proj / gate_up_proj splits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +634,17 @@ pub struct TensorProvenance {
     /// contains `{e}` where the expert index goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackRef>,
+    /// The vendor format of the checkpoint tensor(s) this entry consumes:
+    /// `fp8` | `nvfp4` | `mxfp8`. Absent for dense (bf16 / f16 / f32) sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_format: Option<String>,
+    /// nvfp4 only: `modelopt` | `stacked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavour: Option<String>,
+    /// How the `--store` policy stored the vendor tensor: `original` (its
+    /// bytes transplanted, `transplanted: true`) | `dense` (decoded exactly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -685,6 +733,18 @@ pub struct Header {
     /// Absent on bundles from converter paths that do not record it yet.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub provenance: Option<serde_json::Value>,
+
+    /// The declared activation quantization of the source (autoadd's
+    /// spec.json `activations`), recorded by `convert --activations`. JSON
+    /// `null` (or absent, on bundles converted without the flag) means no
+    /// activation quantization is declared: a backend applies an nvfp4
+    /// entry's input scale only when this is set.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "present_value"
+    )]
+    pub activations: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,6 +852,12 @@ pub struct LayerPrecision {
     /// Skip quantization for this layer entirely.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_quantize: bool,
+}
+
+/// A present JSON value, `null` included, as `Some` (serde's `Option`
+/// would read `null` as `None` and drop a recorded `"activations": null`).
+fn present_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1027,6 +1093,7 @@ mod tests {
             source_ggml_type: None,
             algo: None,
             awq_alpha: None,
+            block: None,
         };
         let s = serde_json::to_string(&entry).unwrap();
         assert!(!s.contains("scale_dtype"), "scale_dtype: None should skip");
@@ -1059,6 +1126,7 @@ mod tests {
             source_ggml_type: None,
             algo: None,
             awq_alpha: None,
+            block: None,
         };
         let s = serde_json::to_string(&entry).unwrap();
         let back: TensorEntry = serde_json::from_str(&s).unwrap();
