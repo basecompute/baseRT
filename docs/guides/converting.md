@@ -21,6 +21,8 @@ Hugging Face and MLX checkpoints are recognized by the `model_type` in their
 | Qwen 2, Qwen 3 | `qwen2`, `qwen3` |
 | Qwen 2 / Qwen 3 MoE | `qwen2_moe`, `qwen3_moe` |
 | Qwen 3.5, 3.6, 3.8 (hybrid, dense and MoE) | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` |
+| Qwen3.8-Flash-Next | `qwen4_exp`, `qwen4_exp_text` |
+| Qwen4 (MoE, in the `qwen4_exp` layout) | `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`; see [Qwen4 and `qwen4_exp`](#qwen4-and-qwen4_exp) |
 | Gemma, Gemma 2, Gemma 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
 | Gemma 4 | `gemma4`, `gemma4_text`, `gemma4_unified` |
 | gpt-oss | `gpt_oss` |
@@ -84,6 +86,52 @@ basert convert ./whisper-large-v3-turbo \
 ```
 
 `whisper-q4.json` and `whisper-f16.json` are the other two.
+
+### Qwen4 and `qwen4_exp`
+
+Qwen3.8-Flash-Next declares `model_type: qwen4_exp`
+(`Qwen4ExpForConditionalGeneration`). Its block is the Qwen 3.5 MoE hybrid
+(Gated-DeltaNet plus periodic gated full attention, routed experts with a
+gated shared expert) with three additions, all read from `text_config`:
+
+- **Hyper-connections** (`hc_count`, `hc_lowrank`): several residual
+  streams, mixed in front of each attention and MLP block.
+- **A per-layer n-gram embedding** (`ple_layer_ids`, `ngram_*`): a hashed
+  n-gram lookup table on the listed layers. The checkpoint may ship it as
+  `split_ngram_parts` row shards; they are joined into one table, and the
+  hash multipliers, per-head vocab sizes and offsets are derived at convert
+  time and written to the header.
+- **The QSA sparse-attention indexer** (`indexer_*`) on the full-attention
+  layers.
+
+A checkpoint whose `model_type` is `qwen4`, `qwen4_text`, `qwen4_moe` or
+`qwen4_moe_text` converts through the same mapper, and is recorded as
+`qwen4_exp`, when its config declares that block: `hc_count`,
+`ple_layer_ids` and `indexer_n_heads` present, and `num_experts` above
+zero. Any other `qwen4*` config fails the conversion and says which keys
+are missing, or that dense variants are not supported yet. Check a
+checkpoint without converting it:
+
+```sh
+basert inventory ./checkpoint --out inventory.json
+```
+
+`arch` in the output is `qwen4_exp` when the checkpoint is accepted.
+
+Precision on these models:
+
+- Every 1-D gain (`hc_norm`, the PLE `norm_key` / `norm_query` /
+  `norm_conv`, the indexer `q_layernorm` / `k_layernorm`, the MTP pre-fc
+  norms) is written at f16, whatever the profile says.
+- `block_inject_weight`, the indexer's `index_qk_proj`, the router and the
+  shared-expert gate keep their stored dtype unless a profile rule names
+  them; a catch-all rule does not reach them.
+- The n-gram table is an embedding: it follows the profile like any other
+  weight and is kept in the GPU-resident region. On Qwen3.8-Flash-Next it is
+  about 320M rows by 160 (roughly 51B parameters, ~100 GB at bf16), by far
+  the largest tensor in the checkpoint, so a profile that keeps embeddings
+  at f16 should say what it wants for
+  `**.ple.ple_embedding.ngram_embedding.weight` explicitly.
 
 ## AWQ calibration
 
