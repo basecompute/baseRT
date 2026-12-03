@@ -602,6 +602,86 @@ fn glm_lists_the_split_kv_b_projections() {
     assert_eq!(md["upstream_rows"], "all");
 }
 
+/// The `qwen4_exp_ngram` checkpoint relabelled as Qwen4 (`model_type`,
+/// the text tower's and `architectures`), its text_config patched with
+/// `extra` (a null value removes the key).
+fn qwen4_relabelled(dir: &Path, model_type: &str, extra: serde_json::Value) {
+    qwen4_exp_ngram(dir, &[(0, 64), (1, 48)], None);
+    let path = dir.join("config.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["model_type"] = serde_json::json!(model_type);
+    cfg["architectures"] = serde_json::json!(["Qwen4MoeForConditionalGeneration"]);
+    let tc = cfg["text_config"].as_object_mut().unwrap();
+    tc.insert(
+        "model_type".into(),
+        serde_json::json!(format!("{model_type}_text")),
+    );
+    for (k, v) in extra.as_object().unwrap() {
+        if v.is_null() {
+            tc.remove(k);
+        } else {
+            tc.insert(k.clone(), v.clone());
+        }
+    }
+    std::fs::write(&path, cfg.to_string()).unwrap();
+}
+
+/// A Qwen4 checkpoint in the qwen4_exp layout lists through `inventory`
+/// exactly as the qwen4_exp one does: same canonical names, classes and
+/// fold groups, the n-gram table an embedding.
+#[test]
+fn qwen4_in_the_qwen4_exp_layout_inventories_as_qwen4_exp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let block = serde_json::json!({"hc_count": 4, "hc_lowrank": 16, "indexer_n_heads": 2,
+        "indexer_kv_heads": 1, "indexer_head_dim": 16, "num_experts": 4,
+        "num_experts_per_tok": 2, "moe_intermediate_size": 32});
+    let exp = tmp.path().join("qwen4_exp");
+    qwen4_relabelled(&exp, "qwen4_exp", block.clone());
+    let q4 = tmp.path().join("qwen4_moe");
+    qwen4_relabelled(&q4, "qwen4_moe", block);
+    ngram_listed(&q4);
+    let inv = |dir: &Path| -> serde_json::Value {
+        let out = dir.with_extension("inventory.json");
+        let mut c = basert();
+        c.arg("inventory").arg(dir).arg("--out").arg(&out);
+        run(c);
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        // `model_type` and the source fingerprint (it hashes config.json)
+        // differ by the labels; the rest is the conversion.
+        v.as_object_mut()
+            .unwrap()
+            .retain(|k, _| ["arch", "config", "tensors", "fold_groups"].contains(&k.as_str()));
+        v
+    };
+    let (a, b) = (inv(&exp), inv(&q4));
+    assert_eq!(b["arch"], "qwen4_exp");
+    assert!(!b["tensors"].as_array().unwrap().is_empty());
+    assert!(b["config"].is_object());
+    assert_eq!(a, b);
+}
+
+/// A Qwen4 checkpoint without the qwen4_exp block, or without routed
+/// experts, fails `inventory` and `convert` with the reason.
+#[test]
+fn qwen4_outside_the_qwen4_exp_layout_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("no_block");
+    qwen4_relabelled(&dir, "qwen4", serde_json::json!({"num_experts": 4}));
+    ngram_rejected(
+        &dir,
+        &["qwen4_exp config keys", "hc_count", "indexer_n_heads"],
+    );
+    let dir = tmp.path().join("dense");
+    qwen4_relabelled(
+        &dir,
+        "qwen4",
+        serde_json::json!({"hc_count": 4, "hc_lowrank": 16, "indexer_n_heads": 2}),
+    );
+    ngram_rejected(&dir, &["no routed experts", "dense Qwen4 variant"]);
+}
+
 /// Shards 0 and 2 without shard 1 are not a table: concatenating them
 /// would put shard 2's rows at shard 1's ids under a plausible shape.
 #[test]
