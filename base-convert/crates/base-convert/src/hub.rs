@@ -776,15 +776,25 @@ fn auto_drafter_row<'a>(
 }
 
 /// The catalog id of the target a served `.base` is: the id its hub-cache
-/// sidecar records for a file the catalog installed, else — a bundle kept
-/// outside the cache and served by path — the one catalog target that
-/// publishes a file of that name. None for a conversion of the user's own.
+/// sidecar records for a file the catalog installed, or for one pulled off
+/// the id's repo listing whose sha256 is a catalog row's of that id (how
+/// 0.5.7 installed Inkling-2-Mini's one bundle, as `default-q4`); else — a
+/// bundle kept outside the cache and served by path — the one catalog
+/// target that publishes a file of that name. None for a conversion of the
+/// user's own.
 fn catalog_target_id(reg: &MergedRegistry, path: &Path) -> Option<String> {
     if let Some(sidecar) = path
         .parent()
         .and_then(|dir| cache::read_sidecar(dir).ok().flatten())
     {
-        return (sidecar.source_kind == "catalog").then_some(sidecar.id);
+        let catalogs_file = || {
+            sidecar.base_sha256.as_deref().is_some_and(|sha| {
+                reg.catalog
+                    .rows(&sidecar.id)
+                    .any(|e| e.speculator_for.is_none() && e.sha256.as_deref() == Some(sha))
+            })
+        };
+        return (sidecar.source_kind == "catalog" || catalogs_file()).then_some(sidecar.id);
     }
     let file = path.file_name()?.to_str()?;
     reg.catalog.target_id_of_file(file).map(str::to_string)
@@ -1459,9 +1469,34 @@ fn named_variant_file(
 }
 
 /// `basert pull <id>`, with no `:variant`.
+/// The quant `basert pull <id>` asks for: the one `--profile` or `--target`
+/// names, else q4 — unless the id is a catalog target with no q4 row at all,
+/// when it is the quant of the id's first row, the catalog's default for it.
+/// Inkling-2-Mini publishes one bundle, `default-bf16`; asked for as q4 it
+/// missed the catalog and was picked off the repo listing instead, which
+/// installed the very same file as `default-q4` under a `huggingface`
+/// sidecar that `basert serve`'s `--speculate auto` does not pair with the
+/// catalog's drafter (catalog_target_id). A q4 row published only for
+/// another backend still counts, so that pull is refused as before.
+fn pull_quant(reg: &MergedRegistry, args: &PullArgs) -> String {
+    let want = quant_token(args);
+    if quant_named(args) {
+        return want;
+    }
+    let want_bits = base_hub::registry::quant_bits(&want).unwrap_or(&want);
+    let mut rows = reg.catalog.rows(&args.id).peekable();
+    let Some(first) = rows.peek().map(|e| e.quant.clone()) else {
+        return want;
+    };
+    if rows.any(|e| base_hub::registry::quant_bits(&e.quant).unwrap_or(&e.quant) == want_bits) {
+        return want;
+    }
+    first
+}
+
 fn pull_id(reg: &MergedRegistry, args: &PullArgs, fetcher: &dyn Fetcher) -> Result<()> {
     let root = reg.root.clone();
-    let want = quant_token(args);
+    let want = pull_quant(reg, args);
     if let Some(file) = &args.file {
         return pull_named_file(reg, args, file, fetcher);
     }
@@ -3905,6 +3940,113 @@ mod tests {
                 .contains("names several files the catalog lists"),
             "{err}"
         );
+    }
+
+    /// A bare `basert pull <id>` asks for q4. A catalog target that
+    /// publishes no q4 (Inkling-2-Mini's one bundle is `default-bf16`) is
+    /// pulled as its catalog row, not picked off the repo listing: the
+    /// listing path installed the same file as `default-q4` with a
+    /// `huggingface` sidecar, and `basert serve`'s `--speculate auto` pairs
+    /// a drafter only with a catalog install (catalog_target_id).
+    #[test]
+    fn a_bare_pull_of_a_catalog_id_without_q4_takes_its_catalog_row() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        fixture_repo(tmp.path(), "basecompute/ink", &[("ink.base", b"bf16")]);
+        let fetcher = MockFetcher::new(tmp.path());
+        let sha = format!("{:x}", Sha256::digest(b"bf16"));
+        let reg = MergedRegistry::new(
+            tmp.path().join("hub"),
+            catalog(&format!(
+                r#"{{"id":"basecompute/ink","hf_repo":"basecompute/ink","quant":"default-bf16","file":"ink.base","arch":"inkling2_loop","sha256":"{sha}"}}"#
+            )),
+        );
+        let args = PullArgs {
+            id: "basecompute/ink".into(),
+            profile: None,
+            target: None,
+            revision: "main".into(),
+            file: None,
+            force: false,
+            dry_run: false,
+        };
+        pull_id(&reg, &args, &fetcher).unwrap();
+        let vdir = reg.root.join("basecompute/ink/default-bf16");
+        assert_eq!(std::fs::read(vdir.join("model.base")).unwrap(), b"bf16");
+        let s = cache::read_sidecar(&vdir).unwrap().unwrap();
+        assert_eq!(s.source_kind, "catalog");
+        assert!(
+            !reg.root.join("basecompute/ink/default-q4").exists(),
+            "the bf16 file must not be installed as q4"
+        );
+        assert_eq!(
+            catalog_target_id(&reg, &vdir.join("model.base")).as_deref(),
+            Some("basecompute/ink")
+        );
+
+        // A quant named by hand is still that quant: no q4 row, no catalog.
+        let q4 = PullArgs {
+            target: Some(TargetScheme::BaseQ4),
+            ..args
+        };
+        assert_eq!(pull_quant(&reg, &q4), "q4");
+
+        // Pulled under 0.5.7, by the listing path: `default-q4`, a
+        // `huggingface` sidecar, the catalog's bytes. Its sha256 is the
+        // catalog row's, so it is that target's file and serve pairs it.
+        let old = reg.root.join("basecompute/ink/default-q4");
+        let base_files = list_base_files(&fetcher, "basecompute/ink", "main").unwrap();
+        pull_base_direct(
+            &reg.root,
+            &q4,
+            "basecompute/ink",
+            "basecompute/ink",
+            "main",
+            &fetcher,
+            &base_files,
+            None,
+            None,
+        )
+        .unwrap();
+        let s = cache::read_sidecar(&old).unwrap().unwrap();
+        assert_eq!(s.source_kind, "huggingface");
+        assert_eq!(
+            catalog_target_id(&reg, &old.join("model.base")).as_deref(),
+            Some("basecompute/ink")
+        );
+        // Another file under that id from the repo listing is not.
+        let mut other = s.clone();
+        other.base_sha256 = Some("0".repeat(64));
+        cache::write_sidecar(&old, &other).unwrap();
+        assert_eq!(catalog_target_id(&reg, &old.join("model.base")), None);
+    }
+
+    /// The bundled catalog's Inkling-2-Mini: a bare pull asks for its one
+    /// bundle, as `basert serve basecompute/Inkling-2-Mini` (0.5.7 notes)
+    /// starts it.
+    #[test]
+    fn a_bare_pull_of_inkling_2_mini_asks_for_its_catalog_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = MergedRegistry::new(
+            tmp.path(),
+            base_hub::registry::CatalogRegistry::bundled().unwrap(),
+        );
+        let bare = |id: &str| PullArgs {
+            id: id.into(),
+            profile: None,
+            target: None,
+            revision: "main".into(),
+            file: None,
+            force: false,
+            dry_run: false,
+        };
+        assert_eq!(
+            pull_quant(&reg, &bare("basecompute/Inkling-2-Mini")),
+            "default-bf16"
+        );
+        // Every id with a q4 bundle still pulls q4.
+        assert_eq!(pull_quant(&reg, &bare("basecompute/Qwen3.8-27B")), "q4");
+        assert_eq!(pull_quant(&reg, &bare("meta-llama/Llama-3.2-1B")), "q4");
     }
 
     /// A cached catalog behind the Hub — the row's sha256 is the old file's,
