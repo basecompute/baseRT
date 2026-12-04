@@ -64,7 +64,7 @@ extern "C" {
 
 #define BASERT_VERSION_MAJOR 0
 #define BASERT_VERSION_MINOR 5
-#define BASERT_VERSION_PATCH 8
+#define BASERT_VERSION_PATCH 9
 
 /// Compile-time version, packed as `(MAJOR<<16) | (MINOR<<8) | PATCH`.
 /// Useful for `#if BASERT_VERSION >= 0x000200` feature checks.
@@ -898,7 +898,11 @@ int baseRT_batch_step_fused_logits_rows(baseRT_model_t model, baseRT_sequence_t 
 /// baseRT_tap_rows_capacity() tapped rows per call; a lane's tapped rows
 /// must fit in its last prefill chunk. A 1-token lane with tap_rows 1 runs
 /// its step serially (the batched decode tables cannot tap). tap_rows may
-/// name 0 rows for lanes that need no taps. Taps are emitted by the llama
+/// name 0 rows for lanes that need no taps. Qwen4 / qwen4_exp taps one index,
+/// n_layers: its pre-mixer residual streams (the input of its final
+/// hyper_connection_mixer, what its MTP head reads), rows of [hc * dim] f32,
+/// which the engine consumes itself (baseRT_read_tap_rows refuses them).
+/// Taps are emitted by the llama
 /// family, Gemma 4, Qwen3.5, gpt-oss and GLM-DSA encoders; a tapped step on any other
 /// architecture returns BASERT_ERR_UNSUPPORTED (BASERT_ERR_OUT_OF_MEMORY
 /// when the tap buffer cannot be allocated).
@@ -946,7 +950,8 @@ int baseRT_speculator_kind(baseRT_model_t model, char *out, int cap);
 
 /// Whether a loaded speculator head can actually run the MTP prologue: the
 /// prologue is an encoder's embedding stage — the Qwen3.5 hybrid encoder's
-/// (`qwen35_mtp_prologue`) or GLM-DSA's nextn one (`glm_mtp_prologue`) — so
+/// (`qwen35_mtp_prologue`), GLM-DSA's nextn one (`glm_mtp_prologue`) or the
+/// Qwen4 (qwen4_exp) MtpLayerHC prologue — so
 /// `baseRT_mtp_chain` and the per-step path both refuse a head on any other
 /// architecture. A scheduler should ask this
 /// before granting an MTP strategy rather than registering one whose every
@@ -990,7 +995,9 @@ int baseRT_mtp_prologue(baseRT_model_t head, const uint32_t *next_tokens, int ro
 /// i's draft s; draft 0 is the head's prediction after the last committed
 /// row). Each lane's head sequence ends `counts[i] + n_draft - 1`
 /// positions longer; roll the chained positions back before the next
-/// commit. Requires the head's --paged-kv context; n_draft 1..15.
+/// commit. Requires the head's --paged-kv context; n_draft 1..15. A
+/// qwen4_exp head is refused (it drafts from [hc * dim] f32 pre-mixer rows,
+/// inside the engine's own serving tick).
 int baseRT_mtp_chain(baseRT_model_t head, baseRT_sequence_t *seqs, int n_seqs, const uint32_t *tokens,
                      const int *counts, const void *hidden_f16, int n_draft, uint32_t *out_drafts);
 
@@ -998,7 +1005,8 @@ int baseRT_mtp_chain(baseRT_model_t head, baseRT_sequence_t *seqs, int n_seqs, c
 /// recent tapped step into `out_f16`: n_rows * dim halves, row-major, rows
 /// in lane order as fed. Bounded by that step: `tap_index` below its tap
 /// count and `n_rows` at most its tapped rows (BASERT_ERR_INVALID_ARGUMENT
-/// otherwise). Returns dim, or <0 on error.
+/// otherwise). Returns dim, or <0 on error (BASERT_ERR_UNSUPPORTED on a
+/// model whose tap rows are not [dim] f16: qwen4_exp).
 int baseRT_read_tap_rows(baseRT_model_t model, int tap_index, int n_rows, void *out_f16);
 
 /// Block drafters (DFlash / DSpark): load a drafter SIDECAR bundle (arch

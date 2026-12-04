@@ -353,7 +353,16 @@ pub fn hf_mapper_for_model_type(model_type: &str) -> Option<&'static dyn HfMappe
         "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35_moe" => Some(&qwen::Qwen35MoeHfMapper),
         // Qwen3.8-Flash-Next: the Qwen3.5-MoE hybrid plus hyper-connections,
         // a per-layer n-gram embedding and the QSA sparse-attention indexer.
-        "qwen4_exp" | "qwen4_exp_text" => Some(&qwen::Qwen4ExpHfMapper),
+        // The public Qwen4 MoE release (`Qwen4MoeForConditionalGeneration`,
+        // e.g. Qwen/Qwen4-35B-A3B) ships the same architecture under
+        // `qwen4_moe` / `qwen4_moe_text`: HF's modeling_qwen4_moe.py is
+        // modeling_qwen4_exp.py renamed (definition-for-definition equal as
+        // of transformers #51678), so it converts to the same `qwen4_exp`
+        // runtime arch. Only the geometry differs (experts, heads,
+        // hc_lowrank, indexer head dim, n-gram vocab), all read from config.
+        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => {
+            Some(&qwen::Qwen4ExpHfMapper)
+        }
         "nomic_bert" | "nomic-bert" => Some(&bert::NomicBertHfMapper),
         // Muse Glimmer: dense SWA/global decoder with a perception (ViT)
         // tower. The multimodal wrapper is `muse_glimmer`
@@ -421,6 +430,8 @@ pub const SUPPORTED_HF_MODEL_TYPES: &[&str] = &[
     "qwen35_moe",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "nomic_bert",
     "gemma",
     "gemma2",
