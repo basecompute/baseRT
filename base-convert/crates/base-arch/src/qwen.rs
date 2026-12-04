@@ -417,6 +417,71 @@ impl crate::HfMapper for Qwen4ExpHfMapper {
     }
 }
 
+/// The `text_config` keys that mark the `qwen4_exp` block: the
+/// hyper-connection streams, the PLE n-gram layers and the QSA indexer.
+/// A Qwen4 checkpoint converts through [`Qwen4ExpHfMapper`] only when its
+/// config declares all three.
+pub const QWEN4_EXP_CONFIG_MARKERS: [&str; 3] = ["hc_count", "ple_layer_ids", "indexer_n_heads"];
+
+/// Qwen4 (`qwen4` / `qwen4_moe`, text towers `qwen4_text` /
+/// `qwen4_moe_text`) through the `qwen4_exp` mapper, for the checkpoints
+/// whose block it describes. Qwen3.8-Flash-Next shipped the `qwen4_exp`
+/// layout ahead of a `qwen4` model_type, so a Qwen4 checkpoint that keeps
+/// that layout converts as `qwen4_exp`. One that does not — a missing
+/// marker key, or no routed experts (the `qwen4_exp` engine model is the
+/// MoE block: routed experts plus the gated shared expert) — fails the
+/// conversion instead of producing a bundle that loads and generates with
+/// a misread block.
+pub struct Qwen4HfMapper;
+
+/// Why a `qwen4*` config cannot convert as `qwen4_exp`, or `Ok`.
+pub fn qwen4_check_config(c: &serde_json::Value) -> Result<()> {
+    let tc = c.get("text_config").unwrap_or(c);
+    let missing: Vec<&str> = QWEN4_EXP_CONFIG_MARKERS
+        .iter()
+        .copied()
+        .filter(|k| tc.get(*k).is_none_or(|v| v.is_null()))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "qwen4 checkpoint lacks the qwen4_exp config keys {missing:?}: its block is \
+             not the Qwen3.8-Flash-Next (qwen4_exp) layout, the only Qwen4-family layout \
+             the converter maps — converting it would misread the block."
+        );
+    }
+    let experts = tc.get("num_experts").and_then(|v| v.as_u64()).unwrap_or(0);
+    if experts == 0 {
+        anyhow::bail!(
+            "qwen4 checkpoint has no routed experts (num_experts absent or 0): the \
+             qwen4_exp model is the MoE block (routed experts plus the gated shared \
+             expert), so a dense Qwen4 variant is not supported yet."
+        );
+    }
+    Ok(())
+}
+
+impl crate::HfMapper for Qwen4HfMapper {
+    fn canonical_arch(&self) -> &'static str {
+        Qwen4ExpHfMapper.canonical_arch()
+    }
+    fn norm_shift(&self, canonical: &str) -> f32 {
+        Qwen4ExpHfMapper.norm_shift(canonical)
+    }
+    fn mlx_norm_shift(&self, canonical: &str) -> f32 {
+        Qwen4ExpHfMapper.mlx_norm_shift(canonical)
+    }
+    fn config_from_hf(&self, c: &serde_json::Value) -> Result<crate::ArchConfig> {
+        qwen4_check_config(c)?;
+        Qwen4ExpHfMapper.config_from_hf(c)
+    }
+    fn tensor_class(&self, canonical: &str, shape: &[u64]) -> TensorClass {
+        Qwen4ExpHfMapper.tensor_class(canonical, shape)
+    }
+    fn fold_groups(&self, tensors: &[(String, Vec<u64>)], cfg: &ArchConfig) -> Vec<FoldGroup> {
+        Qwen4ExpHfMapper.fold_groups(tensors, cfg)
+    }
+}
+
 /// Which blocks a Qwen family has, for the shared declaration below.
 #[derive(Copy, Clone)]
 pub struct QwenBlocks {
@@ -1132,5 +1197,174 @@ mod tests {
         assert_eq!(m["attn_output_gate"], json!(true));
         assert_eq!(m["mrope_section"], json!([11, 11, 10]));
         assert!(m.contains_key("layer_types"));
+    }
+
+    /// A Qwen4 MoE config in the qwen4_exp layout: Qwen3.8-Flash-Next's
+    /// text_config keys at toy sizes.
+    fn qwen4_moe_config(model_type: &str, text_type: &str) -> serde_json::Value {
+        let mut tc = json!({
+            "model_type": text_type,
+            "hidden_size": 64, "num_hidden_layers": 4, "vocab_size": 256,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 4096,
+            "layer_types": ["linear_attention", "linear_attention",
+                            "linear_attention", "full_attention"],
+            "full_attention_interval": 4, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 16, "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4, "linear_value_head_dim": 16,
+            "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32, "eos_token_id": 2,
+            "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25,
+                                "mrope_section": [11, 11, 10], "mrope_interleaved": true}
+        });
+        let block = json!({
+            "hc_count": 4, "hc_lowrank": 16, "output_gate_type": "silu",
+            "ple_layer_ids": [1], "ple_embed_dim": 64, "ple_conv_kernel_size": 4,
+            "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 1000,
+            "make_ngram_vocab_size_divisible_by": 128, "split_ngram_parts": 4,
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 32,
+            "indexer_budget": 512, "indexer_compress_ratio": 4
+        });
+        let obj = tc.as_object_mut().unwrap();
+        for (k, v) in block.as_object().unwrap() {
+            obj.insert(k.clone(), v.clone());
+        }
+        json!({"model_type": model_type, "text_config": tc})
+    }
+
+    /// Every qwen4 spelling resolves to the guarded mapper and lands on the
+    /// qwen4_exp canonical arch, the one the runtime and the n-gram table
+    /// handling key on.
+    #[test]
+    fn qwen4_model_types_convert_as_qwen4_exp() {
+        for mt in ["qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"] {
+            let m = crate::hf_mapper_for_model_type(mt).unwrap();
+            assert_eq!(m.canonical_arch(), "qwen4_exp", "{mt}");
+            assert!(crate::SUPPORTED_HF_MODEL_TYPES.contains(&mt), "{mt}");
+        }
+    }
+
+    /// A config in the qwen4_exp layout parses exactly as the qwen4_exp
+    /// mapper parses it: the hyper-connection, indexer and n-gram keys
+    /// reach the header config unchanged.
+    #[test]
+    fn qwen4_config_matches_qwen4_exp() {
+        let c = qwen4_moe_config("qwen4_moe", "qwen4_moe_text");
+        let via_qwen4 = Qwen4HfMapper.config_from_hf(&c).unwrap();
+        let via_exp = Qwen4ExpHfMapper.config_from_hf(&c).unwrap();
+        assert_eq!(via_qwen4.num_experts, 8);
+        assert_eq!(via_qwen4.num_experts, via_exp.num_experts);
+        assert_eq!(via_qwen4.extra_config, via_exp.extra_config);
+        let x = &via_qwen4.extra_config;
+        assert_eq!(x["hc_count"], json!(4));
+        assert_eq!(x["indexer_n_heads"], json!(4));
+        assert_eq!(x["ple_layer_ids"], json!([1]));
+        assert_eq!(x["ngram_padded_vocab"].as_array().unwrap().len(), 1);
+    }
+
+    /// A qwen4 config missing any qwen4_exp marker is refused, naming the
+    /// missing keys; a null value counts as missing.
+    #[test]
+    fn qwen4_without_the_qwen4_exp_block_is_refused() {
+        for key in QWEN4_EXP_CONFIG_MARKERS {
+            let mut c = qwen4_moe_config("qwen4_moe", "qwen4_moe_text");
+            c["text_config"].as_object_mut().unwrap().remove(key);
+            let err = Qwen4HfMapper.config_from_hf(&c).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+            assert!(err.contains("qwen4_exp"), "{err}");
+
+            let mut c = qwen4_moe_config("qwen4_moe", "qwen4_moe_text");
+            c["text_config"][key] = serde_json::Value::Null;
+            assert!(Qwen4HfMapper.config_from_hf(&c).is_err(), "{key} null");
+        }
+        // A plain Qwen3-style config under the qwen4 name names all three.
+        let c = json!({"model_type": "qwen4", "hidden_size": 64, "num_hidden_layers": 2,
+                       "num_attention_heads": 2, "num_key_value_heads": 1,
+                       "intermediate_size": 128, "vocab_size": 256});
+        let err = Qwen4HfMapper.config_from_hf(&c).unwrap_err().to_string();
+        for key in QWEN4_EXP_CONFIG_MARKERS {
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    /// The qwen4_exp model is the MoE block: a dense Qwen4 config (no
+    /// `num_experts`, or 0) is refused even with every marker present.
+    #[test]
+    fn dense_qwen4_is_refused() {
+        let mut c = qwen4_moe_config("qwen4", "qwen4_text");
+        c["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("num_experts");
+        c["text_config"]["intermediate_size"] = json!(128);
+        let err = Qwen4HfMapper.config_from_hf(&c).unwrap_err().to_string();
+        assert!(err.contains("num_experts"), "{err}");
+        assert!(err.contains("dense"), "{err}");
+        c["text_config"]["num_experts"] = json!(0);
+        assert!(Qwen4HfMapper.config_from_hf(&c).is_err());
+    }
+
+    /// Classes and folds go through the qwen4_exp declaration unchanged,
+    /// on Qwen3.8-Flash-Next's tensor names (canonical: `model.language_model.`
+    /// stripped).
+    #[test]
+    fn qwen4_classes_and_folds_match_qwen4_exp() {
+        let names: [(&str, &[u64]); 14] = [
+            ("embed_tokens.weight", &[256, 64]),
+            (
+                "layers.1.ple.ple_embedding.ngram_embedding.weight",
+                &[384, 64],
+            ),
+            ("layers.1.ple.key_proj.weight", &[64, 64]),
+            ("layers.1.ple.norm_key.weight", &[64]),
+            (
+                "layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                &[16, 256],
+            ),
+            (
+                "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+                &[256, 16],
+            ),
+            (
+                "layers.0.attn_hyper_connection.block_inject_weight.weight",
+                &[4, 64],
+            ),
+            ("layers.0.attn_hyper_connection.hc_norm.weight", &[64]),
+            ("layers.0.linear_attn.in_proj_qkv.weight", &[96, 64]),
+            ("layers.3.self_attn.v_proj.weight", &[32, 64]),
+            ("layers.3.self_attn.o_proj.weight", &[64, 64]),
+            (
+                "layers.3.self_attn.indexer.index_qk_proj.weight",
+                &[160, 64],
+            ),
+            ("layers.3.self_attn.indexer.q_layernorm.weight", &[32]),
+            ("layers.3.mlp.shared_expert.down_proj.weight", &[64, 32]),
+        ];
+        let tensors: Vec<(String, Vec<u64>)> = names
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.to_vec()))
+            .collect();
+        for (n, s) in &tensors {
+            assert_eq!(
+                Qwen4HfMapper.tensor_class(n, s),
+                Qwen4ExpHfMapper.tensor_class(n, s),
+                "{n}"
+            );
+            assert_eq!(
+                Qwen4HfMapper.norm_shift(n),
+                Qwen4ExpHfMapper.norm_shift(n),
+                "{n}"
+            );
+        }
+        assert_eq!(
+            Qwen4HfMapper.tensor_class(&tensors[1].0, &tensors[1].1),
+            TensorClass::Embedding
+        );
+        let cfg = Qwen4HfMapper
+            .config_from_hf(&qwen4_moe_config("qwen4_moe", "qwen4_moe_text"))
+            .unwrap();
+        let a = format!("{:?}", Qwen4HfMapper.fold_groups(&tensors, &cfg));
+        let b = format!("{:?}", Qwen4ExpHfMapper.fold_groups(&tensors, &cfg));
+        assert_eq!(a, b);
     }
 }
