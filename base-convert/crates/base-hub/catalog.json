@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-04",
+  "updated": "2026-12-05",
   "models": [
     {
       "id": "basecompute/Inkling-2-Mini",
@@ -648,6 +648,32 @@
       "quant": "default-q8",
       "size": 28934225920,
       "sha256": "62cf0e6caa6270bcd3964963a259ac850c76a054e010eb19e50322fc30d8559e",
+      "speculator": "mtp"
+    },
+    {
+      "id": "basecompute/Qwen4-35B-A3B",
+      "hf_repo": "basecompute/Qwen4-35B-A3B",
+      "file": "Qwen4-35B-A3B-Q4mix.base",
+      "revision": "main",
+      "source_repo": "Qwen/Qwen4-35B-A3B",
+      "arch": "qwen4_exp",
+      "quant": "default-q4",
+      "size": 34920851456,
+      "sha256": "16844a52ed35fca6b0b7a0c9723ae7526f0f2fd94b4006ecc153e2b4ea8ef1ab",
+      "backend": "metal",
+      "speculator": "mtp"
+    },
+    {
+      "id": "basecompute/Qwen4-35B-A3B",
+      "hf_repo": "basecompute/Qwen4-35B-A3B",
+      "file": "Qwen4-35B-A3B-Q4.base",
+      "revision": "main",
+      "source_repo": "Qwen/Qwen4-35B-A3B",
+      "arch": "qwen4_exp",
+      "quant": "default-q4-uniform",
+      "size": 33469949952,
+      "sha256": "615d444c873eeabf4a0bdfc1c4fbf2595c03ac28b9ddf876af8b93cf9159a96c",
+      "backend": "metal",
       "speculator": "mtp"
     },
     {

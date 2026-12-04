@@ -678,6 +678,52 @@ mod tests {
     }
 
     #[test]
+    fn bundled_catalog_serves_qwen4_35b_a3b_as_its_q4mix_bundle() {
+        // The repo holds two 4-bit bundles. `default-q4`, what a bare pull,
+        // `:q4` and superfluid's default variant take, is the q4mix recipe
+        // (`qwen4-moe-q4mix`); the uniform 4-bit file is a row of its own,
+        // pulled by its variant name or with --file. Both carry the model's
+        // MTP head, and the qwen4_exp encoder runs on Metal only, so a pull
+        // elsewhere is refused before the download.
+        let reg = CatalogRegistry::bundled().unwrap();
+        let id = "basecompute/Qwen4-35B-A3B";
+        let rows: Vec<_> = reg.rows(id).collect();
+        let named: Vec<_> = rows
+            .iter()
+            .map(|e| (e.quant.as_str(), e.file.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("default-q4", "Qwen4-35B-A3B-Q4mix.base"),
+                ("default-q4-uniform", "Qwen4-35B-A3B-Q4.base"),
+            ]
+        );
+        for e in &rows {
+            assert_eq!(e.arch.as_deref(), Some("qwen4_exp"), "{}", e.file);
+            assert_eq!(e.backend.as_deref(), Some("metal"), "{}", e.file);
+            assert_eq!(e.speculator.as_deref(), Some("mtp"), "{}", e.file);
+            assert!(e.sha256.is_some() && e.size.is_some(), "{}", e.file);
+        }
+        for want in [None, Some("q4")] {
+            let (got, locked) = reg.resolve_with_status(id, want);
+            if CatalogRegistry::client_backend() == "metal" {
+                match got {
+                    Some(ModelRef::Catalog { file, variant, .. }) => {
+                        assert_eq!(file, "Qwen4-35B-A3B-Q4mix.base", "{want:?}");
+                        assert_eq!(variant, "default-q4", "{want:?}");
+                    }
+                    other => panic!("{want:?}: expected the q4mix row, got {other:?}"),
+                }
+            } else {
+                assert_eq!((got, locked), (None, true), "{want:?}");
+            }
+        }
+        // Its head drafts for it: no sidecar is paired ahead of it.
+        assert!(reg.auto_drafter(id).is_none());
+    }
+
+    #[test]
     fn resolve_prefers_catalog_then_hf() {
         let tmp = tempfile::tempdir().unwrap();
         let reg = MergedRegistry::new(tmp.path(), catalog_with_one());

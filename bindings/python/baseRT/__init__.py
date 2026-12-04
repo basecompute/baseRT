@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-__version__ = "0.5.8"
+__version__ = "0.5.9"
 
 # ---------------------------------------------------------------------------
 # Library loading

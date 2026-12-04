@@ -589,6 +589,17 @@ pub fn run(rest: &[String]) -> Result<()> {
         }
         eprintln!("basert serve: {note}");
     }
+    // A superfluid from before 0.2.6 serves a Qwen4 bundle without Qwen4's
+    // chat protocol and says nothing: `--dialect qwen4`, which it does not
+    // know, stops here with the way out; under `auto` the start goes on with
+    // the notice said (the completions routes are served as they are).
+    let dialect = passed_value(&o.passthrough, "--dialect");
+    if let Some(note) = qwen4_protocol_notice(&o.models, dialect, serving.release.as_deref()) {
+        if dialect == Some("qwen4") {
+            fail(&format!("basert serve: {note}"));
+        }
+        eprintln!("basert serve: {note}");
+    }
     std::fs::create_dir_all(&home)
         .with_context(|| format!("Error: could not create {}", home.display()))?;
 
@@ -672,6 +683,81 @@ pub(crate) fn embedded_head_kind(path: &Path) -> Option<String> {
         .get("kind")?
         .as_str()
         .map(str::to_string)
+}
+
+/// What `basert serve` says before launching a superfluid that does not speak
+/// Qwen4's chat protocol: a model's chat template is Qwen4's, the dialect is
+/// superfluid's to pick (`auto`, or none named) or `qwen4`, and `release` —
+/// the superfluid about to run, as `vX.Y.Z` — predates 0.2.6, the first
+/// release with the `qwen4` dialect. Earlier ones take the template's ChatML
+/// markers for the curated ChatML dialect and frame every chat as Qwen3.5's
+/// without a word, and answer `--dialect qwen4` with "unknown dialect". None
+/// when there is nothing to say: another dialect was named (the user's
+/// pick), or the release is not a version this can compare.
+pub(crate) fn qwen4_protocol_notice(
+    models: &[String],
+    dialect: Option<&str>,
+    release: Option<&str>,
+) -> Option<String> {
+    let dialect = dialect.unwrap_or("auto");
+    if !matches!(dialect, "auto" | "qwen4") {
+        return None;
+    }
+    let release = release?;
+    if !release_predates(release, (0, 2, 6))? {
+        return None;
+    }
+    let model = models
+        .iter()
+        .find(|m| speaks_qwen4_protocol(Path::new(m)))?;
+    Some(format!(
+        "superfluid {release} does not speak Qwen4's chat protocol, which {model} uses (this one {}); \
+         superfluid 0.2.6 or later does; run `basert superfluid install --force`, or `basert self update`",
+        if dialect == "qwen4" {
+            "does not know `--dialect qwen4`"
+        } else {
+            "frames chats as Qwen3.5's ChatML"
+        }
+    ))
+}
+
+/// Whether a bundle's chat template is Qwen4's, by the two marks superfluid's
+/// own `qwen4` dialect goes by: the reasoning effort stated in a system turn,
+/// and tool results in a `tool` turn.
+pub(crate) fn speaks_qwen4_protocol(path: &Path) -> bool {
+    let Ok(h) = base_format::BaseReader::read_header(path) else {
+        return false;
+    };
+    let fields = &h.tokenizer.fields;
+    // `chat_template.jinja` is carried under `tokenizer.chat_template`; a
+    // checkpoint without that file keeps its template in tokenizer_config.json.
+    let template = fields
+        .get("tokenizer.chat_template")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            fields
+                .get("tokenizer_config.json")?
+                .get("chat_template")?
+                .as_str()
+        });
+    template.is_some_and(|t| {
+        t.contains("Reasoning effort is set to ") && t.contains("<|im_start|>tool")
+    })
+}
+
+/// The value the first `--flag value` or `--flag=value` among the arguments
+/// passed through to superfluid gives.
+fn passed_value<'a>(rest: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == flag {
+            return it.next().map(String::as_str);
+        }
+        if let Some(v) = a.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// Whether `release` (`v0.1.5`, `0.1.5`) is older than `want`; None when it
@@ -763,6 +849,101 @@ fn first_model_under(dir: &Path, depth: usize) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `basert serve` says, before a superfluid from before 0.2.6 starts a
+    /// model whose chat template is Qwen4's, that it will be framed as
+    /// Qwen3.5's ChatML — only when the dialect is superfluid's to pick or
+    /// `qwen4`, and the release is one it can compare and predates 0.2.6.
+    #[test]
+    fn a_superfluid_before_0_2_6_is_told_about_qwen4s_chat_protocol() {
+        use base_format::{FORMAT_VERSION, MAGIC};
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        // A header-only bundle (read_header never reaches the blob), its chat
+        // template where the converter puts it: `chat_template.jinja` under
+        // `tokenizer.chat_template`, else inside tokenizer_config.json.
+        let bundle = |name: &str, arch: &str, slot: &str, template: &str| -> String {
+            let mut h = crate::embed::fixtures::header(arch, serde_json::json!({"hidden_size": 8}));
+            let value = match slot {
+                "tokenizer_config.json" => serde_json::json!({ "chat_template": template }),
+                _ => serde_json::json!(template),
+            };
+            h.tokenizer.fields.insert(slot.to_string(), value);
+            let path = tmp.path().join(name);
+            let json = h.to_canonical_json().unwrap();
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&MAGIC).unwrap();
+            f.write_all(&FORMAT_VERSION.to_le_bytes()).unwrap();
+            f.write_all(&(json.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&json).unwrap();
+            path.display().to_string()
+        };
+        const QWEN4: &str = "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n\
+                             {% if m.role == 'tool' %}<|im_start|>tool\n{{ m.content }}<|im_end|>\n{% endif %}";
+        // Qwen3.5 / Flash-Next: ChatML too, tool results in a user turn.
+        const QWEN35: &str =
+            "<|im_start|>user\n<tool_response>{{ m.content }}</tool_response><|im_end|>\n";
+        let qwen4 = bundle("qwen4.base", "qwen4_exp", "tokenizer.chat_template", QWEN4);
+        let in_config = bundle("config.base", "qwen4_exp", "tokenizer_config.json", QWEN4);
+        let flash_next = bundle("next.base", "qwen4_exp", "tokenizer.chat_template", QWEN35);
+        let note = |models: &[&str], dialect: Option<&str>, rel: Option<&str>| {
+            let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+            qwen4_protocol_notice(&models, dialect, rel)
+        };
+
+        let said = note(&[&qwen4], None, Some("v0.2.5")).unwrap();
+        assert!(
+            said.contains("v0.2.5")
+                && said.contains("qwen4.base")
+                && said.contains("install --force")
+                && said.contains("frames chats as Qwen3.5's ChatML"),
+            "{said}"
+        );
+        let said = note(&[&flash_next, &in_config], Some("auto"), Some("0.2.5")).unwrap();
+        assert!(
+            said.contains("config.base") && said.contains("Qwen3.5's ChatML"),
+            "{said}"
+        );
+        let said = note(&[&qwen4], Some("qwen4"), Some("v0.1.14")).unwrap();
+        assert!(said.contains("does not know `--dialect qwen4`"), "{said}");
+
+        let quiet: [(&[&str], Option<&str>, Option<&str>); 8] = [
+            (&[&qwen4], None, Some("v0.2.6")),
+            (&[&qwen4], Some("qwen4"), Some("v0.3.0")),
+            (&[&qwen4], Some("template"), Some("v0.2.5")),
+            (&[&qwen4], Some("raw"), Some("v0.2.5")),
+            // The arch is Flash-Next's too: the template decides, not the arch.
+            (&[&flash_next], None, Some("v0.2.5")),
+            (&[&flash_next], Some("qwen4"), Some("v0.2.5")),
+            (&[&qwen4], None, None),
+            (&[&qwen4], None, Some("of a release it does not say")),
+        ];
+        for (models, dialect, rel) in quiet {
+            assert_eq!(
+                note(models, dialect, rel),
+                None,
+                "{models:?} {dialect:?} {rel:?}"
+            );
+        }
+        assert_eq!(note(&["/nonexistent/x.base"], None, Some("v0.2.5")), None);
+
+        // The dialect as it is passed through to superfluid, in either spelling.
+        let args =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|w| w.to_string()).collect() };
+        assert_eq!(
+            passed_value(&args(&["--tui", "--dialect", "qwen4"]), "--dialect"),
+            Some("qwen4")
+        );
+        assert_eq!(
+            passed_value(&args(&["--dialect=template", "--tui"]), "--dialect"),
+            Some("template")
+        );
+        assert_eq!(
+            passed_value(&args(&["--dialects=x", "--tui"]), "--dialect"),
+            None
+        );
+        assert_eq!(passed_value(&args(&["--dialect"]), "--dialect"), None);
+    }
 
     /// `basert serve` says, before a superfluid from before 0.1.6 starts,
     /// that it cannot use a model's embedded Gemma 4 head — only when

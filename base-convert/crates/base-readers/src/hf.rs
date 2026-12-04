@@ -186,8 +186,23 @@ impl HfDir {
         let config: serde_json::Value =
             serde_json::from_slice(&config_bytes).context("parsing config.json")?;
 
-        let tokenizer_json = read_optional_json(&dir.join("tokenizer.json"))?;
-        let tokenizer_config = read_optional_json(&dir.join("tokenizer_config.json"))?;
+        // Qwen4 ships a tiktoken-based remote-code tokenizer at the root
+        // (`tiktoken.model`, a `tokenizer_config.json` naming
+        // `Qwen4Tokenizer`) and the HF-compatible set — `tokenizer.json`, its
+        // own `tokenizer_config.json` and `chat_template.jinja` — under
+        // `tokenizer-compat/`. With no root `tokenizer.json`, read all three
+        // from there as one set: the root config describes the remote-code
+        // tokenizer, not the BPE one the runtime loads.
+        let tok_dir = {
+            let compat = dir.join("tokenizer-compat");
+            if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+                compat
+            } else {
+                dir.to_path_buf()
+            }
+        };
+        let tokenizer_json = read_optional_json(&tok_dir.join("tokenizer.json"))?;
+        let tokenizer_config = read_optional_json(&tok_dir.join("tokenizer_config.json"))?;
         // HF stores the chat template in one of two places. Recent checkpoints
         // (Gemma 4 onwards) put it in a standalone `chat_template.jinja` file —
         // useful when the template wants multi-line Jinja or conditional
@@ -196,7 +211,7 @@ impl HfDir {
         // `tokenizer_config.json` under the `chat_template` key. Read either,
         // preferring the standalone file when both exist.
         let chat_template_jinja = {
-            let p = dir.join("chat_template.jinja");
+            let p = tok_dir.join("chat_template.jinja");
             if p.exists() {
                 Some(std::fs::read_to_string(&p).with_context(|| format!("reading {:?}", p))?)
             } else {
@@ -1246,5 +1261,63 @@ mod fp8_tests {
         );
         let err = refusal(HfDir::open(tmp.path()));
         assert!(err.contains("weight_block_size unknown"), "{err}");
+    }
+
+    /// Qwen4's layout: a remote-code tokenizer config at the root, the
+    /// HF-compatible tokenizer set under `tokenizer-compat/`. With no root
+    /// `tokenizer.json`, all three files come from the compat dir — the
+    /// root config is not paired with them. A root `tokenizer.json` keeps
+    /// the root set even when a compat dir exists.
+    #[test]
+    fn tokenizer_compat_dir_is_read_as_one_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("config.json"), br#"{"model_type": "test"}"#).unwrap();
+        write_safetensors(
+            &root.join("model.safetensors"),
+            &[("l.weight", "F32", &[1], f32_bytes(&[1.0]))],
+        );
+        std::fs::write(
+            root.join("tokenizer_config.json"),
+            br#"{"tokenizer_class": "Qwen4Tokenizer"}"#,
+        )
+        .unwrap();
+        let compat = root.join("tokenizer-compat");
+        std::fs::create_dir(&compat).unwrap();
+        std::fs::write(
+            compat.join("tokenizer.json"),
+            br#"{"model": {"type": "BPE"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            br#"{"tokenizer_class": "TokenizersBackend"}"#,
+        )
+        .unwrap();
+        std::fs::write(compat.join("chat_template.jinja"), "{{ compat }}").unwrap();
+
+        let hf = HfDir::open(root).unwrap();
+        assert_eq!(hf.tokenizer_json.as_ref().unwrap()["model"]["type"], "BPE");
+        assert_eq!(
+            hf.tokenizer_config.as_ref().unwrap()["tokenizer_class"],
+            "TokenizersBackend"
+        );
+        assert_eq!(hf.chat_template_jinja.as_deref(), Some("{{ compat }}"));
+
+        std::fs::write(
+            root.join("tokenizer.json"),
+            br#"{"model": {"type": "WordPiece"}}"#,
+        )
+        .unwrap();
+        let hf = HfDir::open(root).unwrap();
+        assert_eq!(
+            hf.tokenizer_json.as_ref().unwrap()["model"]["type"],
+            "WordPiece"
+        );
+        assert_eq!(
+            hf.tokenizer_config.as_ref().unwrap()["tokenizer_class"],
+            "Qwen4Tokenizer"
+        );
+        assert_eq!(hf.chat_template_jinja, None);
     }
 }

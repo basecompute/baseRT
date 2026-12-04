@@ -1040,6 +1040,146 @@ mod tests {
         assert_eq!(m["linear_num_value_heads"], json!(32));
     }
 
+    /// Qwen/Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration`, model_type
+    /// `qwen4_moe`): the public release of the Flash-Next architecture. Its
+    /// config (verbatim but for an 8-layer schedule) must resolve to the
+    /// Flash-Next mapper and surface this checkpoint's geometry, which
+    /// differs from Flash-Next's: 256 experts top-8, hc_lowrank 256, a
+    /// 128-wide indexer head, the sigmoid GDN output gate, and an n-gram
+    /// vocab of 10M rounded to 512. The n-gram tables are the values
+    /// upstream's `Qwen4MoeTextNGramEmbedding` derives (computed with its
+    /// `_splitmix64` / `_find_nth_prime_after`, seed 1234 by default).
+    #[test]
+    fn qwen4_moe_35b_a3b_config_from_hf() {
+        // A raw string: the config is too deep for `json!`'s recursion limit.
+        let cfg: serde_json::Value = serde_json::from_str(
+            r#"{
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "attention_bias": false,
+                "bos_token_id": 248044,
+                "eos_token_id": 248044,
+                "full_attention_interval": 4,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "head_dim": 256,
+                "heads_per_ngram": 8,
+                "hidden_act": "silu",
+                "hidden_size": 2048,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "indexer_head_dim": 128,
+                "indexer_kv_heads": 1,
+                "indexer_n_heads": 4,
+                "layer_types": [
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention"
+                ],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "make_ngram_vocab_size_divisible_by": 512,
+                "max_position_embeddings": 1048576,
+                "moe_intermediate_size": 512,
+                "mtp_num_hidden_layers": 1,
+                "ngram_size": 3,
+                "ngram_vocab_size_base": 10000000,
+                "num_attention_heads": 16,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_hidden_layers": 8,
+                "num_key_value_heads": 2,
+                "output_gate_type": "sigmoid",
+                "partial_rotary_factor": 0.25,
+                "ple_conv_kernel_size": 4,
+                "ple_embed_dim": 2048,
+                "ple_layer_ids": [2],
+                "rms_norm_eps": 1e-06,
+                "rope_parameters": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                },
+                "shared_expert_intermediate_size": 512,
+                "split_ngram_parts": 128,
+                "tie_word_embeddings": false,
+                "vocab_size": 248320
+            }
+        }"#,
+        )
+        .unwrap();
+        for mt in ["qwen4_moe", "qwen4_moe_text"] {
+            let m = crate::hf_mapper_for_model_type(mt).expect(mt);
+            assert_eq!(m.canonical_arch(), "qwen4_exp", "{mt}");
+        }
+        let c = Qwen4ExpHfMapper.config_from_hf(&cfg).unwrap();
+
+        assert_eq!(c.hidden_size, 2048);
+        assert_eq!(c.num_attention_heads, 16);
+        assert_eq!(c.num_kv_heads, 2);
+        assert_eq!(c.head_dim, 256);
+        assert_eq!(c.intermediate_size, 512);
+        assert_eq!(c.num_experts, 256);
+        assert_eq!(c.num_experts_per_tok, 8);
+        assert_eq!(c.moe_intermediate_size, 512);
+        assert_eq!(c.num_shared_experts, 1);
+        assert!(c.norm_topk_prob);
+        assert_eq!(c.rope_theta, 10_000_000.0);
+        assert_eq!(c.partial_rotary_factor, 0.25);
+        assert!(c.mrope_interleaved);
+        assert_eq!(c.linear_num_value_heads, 32);
+        assert_eq!(c.layer_types[3], "full_attention");
+
+        let x = &c.extra_config;
+        assert_eq!(x["hc_count"], json!(4));
+        assert_eq!(x["hc_lowrank"], json!(256));
+        assert_eq!(x["output_gate_type"], json!("sigmoid"));
+        assert_eq!(x["indexer_n_heads"], json!(4));
+        assert_eq!(x["indexer_kv_heads"], json!(1));
+        assert_eq!(x["indexer_head_dim"], json!(128));
+        assert_eq!(x["indexer_budget"], json!(2048));
+        assert_eq!(x["indexer_compress_ratio"], json!(4));
+        assert_eq!(x["ple_eos_token_id"], json!(248044));
+        assert_eq!(x["ple_layer_ids"], json!([2]));
+        assert_eq!(x["ple_embed_dim"], json!(2048));
+        assert_eq!(x["ngram_vocab_size_base"], json!(10_000_000));
+        assert_eq!(x["split_ngram_parts"], json!(128));
+        assert_eq!(
+            x["ngram_layer_multipliers"],
+            json!([[23703573157769u64, 20109073645365u64, 8052911324071u64]])
+        );
+        assert_eq!(
+            x["ngram_head_vocab_sizes"],
+            json!([[
+                10000019u64,
+                10000079u64,
+                10000103u64,
+                10000121u64,
+                10000139u64,
+                10000141u64,
+                10000169u64,
+                10000189u64,
+                10000223u64,
+                10000229u64,
+                10000247u64,
+                10000253u64,
+                10000261u64,
+                10000271u64,
+                10000303u64,
+                10000339u64
+            ]])
+        );
+        assert_eq!(x["ngram_head_offsets"][0][15], json!(150002747u64));
+        assert_eq!(x["ngram_padded_vocab"], json!([160003584u64]));
+    }
+
     /// Qwen3.5-2B-Base: the multimodal wrapper nests the LM params under
     /// `text_config`, RoPE under `rope_parameters`, and declares a hybrid
     /// Gated-DeltaNet / full-attention layer schedule. The mapper must dig

@@ -751,6 +751,12 @@ fn serve_help_version_and_a_missing_model() {
 /// A header-only bundle (the reader never reaches a blob) of `arch`, with no
 /// speculator head.
 fn headless_bundle(path: &Path, arch: &str) {
+    headless_bundle_with(path, arch, None)
+}
+
+/// A header-only bundle whose tokenizer carries `chat_template`, where the
+/// converter puts a checkpoint's `chat_template.jinja`.
+fn headless_bundle_with(path: &Path, arch: &str, chat_template: Option<&str>) {
     use base_format::{
         AlignmentConfig, Header, HeaderFlags, ModelConfig, QuantScheme, SourceInfo, TargetBackend,
         TokenizerBlob, FORMAT_VERSION, MAGIC,
@@ -768,7 +774,10 @@ fn headless_bundle(path: &Path, arch: &str) {
             filename: "synthetic".to_string(),
         },
         tokenizer: TokenizerBlob {
-            fields: Default::default(),
+            fields: chat_template
+                .map(|t| ("tokenizer.chat_template".to_string(), serde_json::json!(t)))
+                .into_iter()
+                .collect(),
         },
         config: ModelConfig {
             fields: [("hidden_size".to_string(), serde_json::json!(8))]
@@ -796,6 +805,70 @@ fn headless_bundle(path: &Path, arch: &str) {
     bytes.extend(json);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
+}
+
+/// A superfluid from before 0.2.6 has no `qwen4` dialect: it serves a model
+/// whose chat template is Qwen4's as Qwen3.5's ChatML and says nothing. The
+/// start says so and goes on (nothing is replaced under the user); it stops
+/// only for `--dialect qwen4`, which that superfluid would refuse as unknown.
+/// Quiet for a dialect the user named, another model, and 0.2.6.
+#[test]
+fn a_qwen4_model_under_a_superfluid_before_0_2_6_starts_with_a_notice() {
+    let f = fixture();
+    f.install_old("0.2.5");
+    let qwen4 = f.tmp.path().join("qwen4.base");
+    headless_bundle_with(
+        &qwen4,
+        "qwen4_exp",
+        Some(
+            "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n\
+             <|im_start|>tool\n{{ m.content }}<|im_end|>\n",
+        ),
+    );
+    let qwen4 = qwen4.to_str().unwrap();
+    let serve = |model: &str, more: &[&str]| {
+        run(f
+            .basert()
+            .args(["serve", model, "--speculate", "off"])
+            .args(more))
+    };
+    const NOTICE: &str = "superfluid v0.2.5 does not speak Qwen4's chat protocol";
+
+    let (code, out, err) = serve(qwen4, &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("ARGS: serve"), "it still starts: {out}");
+    assert!(
+        err.contains(NOTICE)
+            && err.contains("frames chats as Qwen3.5's ChatML")
+            && err.contains("basert superfluid install --force"),
+        "{err}"
+    );
+    assert_eq!(f.stamp(), "v0.2.5", "nothing is replaced by a start");
+
+    let (code, out, err) = serve(qwen4, &["--dialect", "qwen4"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(!out.contains("ARGS:"), "nothing is started: {out}");
+    assert!(
+        err.contains(NOTICE) && err.contains("does not know `--dialect qwen4`"),
+        "{err}"
+    );
+
+    let (code, out, err) = serve(qwen4, &["--dialect=template"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("--dialect=template"), "{out}");
+    assert!(!err.contains("chat protocol"), "the user's pick: {err}");
+
+    let other = f.tmp.path().join("gemma.base");
+    headless_bundle(&other, "gemma4");
+    let (code, out, err) = serve(other.to_str().unwrap(), &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("chat protocol"), "{err}");
+
+    fs::write(f.install.join(".release"), "v0.2.6\n").unwrap();
+    let (code, out, err) = serve(qwen4, &["--dialect", "qwen4"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("--dialect qwen4"), "{out}");
+    assert!(!err.contains("chat protocol"), "{err}");
 }
 
 /// The default `auto` pulls a catalog model again when its installed file
