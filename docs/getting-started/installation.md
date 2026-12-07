@@ -95,6 +95,36 @@ Overrides (set as environment variables before running):
 | `BASERT_FORCE` | Set to `1` to reinstall even if already up to date | unset |
 | `BASERT_NO_MODIFY_PATH` | Set to `1` to skip editing shell profiles | unset |
 
+### Windows (from 0.6.0)
+
+BaseRT runs on Windows 11 x86-64 with an AMD Strix Halo (Radeon 8060S, 8050S)
+or Strix Point (Radeon 890M, 880M) GPU, through AMD's HIP runtime: AMD's
+display driver (AMD Software: Adrenalin Edition, which installs
+`amdhip64_7.dll`) and AMD's HIP SDK for Windows (7.2 is the tested one, for
+hipBLAS and hipBLASLt). In PowerShell (Windows PowerShell 5.1 or PowerShell
+7), as yourself, not as an administrator:
+
+```powershell
+irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex
+```
+
+The script downloads the newest release with a Windows bundle, checks its
+SHA-256 against the one the release publishes, unpacks it under
+`%USERPROFILE%\.basert\versions\<v>\` and has its `basert` place it:
+`versions\current` is a directory junction to the version in use (a link any
+user may make), and that folder is what goes on your user `PATH`. It installs
+Superfluid and says what the engine still needs (the driver, the HIP SDK; the
+NPU driver is optional). A terminal opened afterwards finds `basert`.
+`basert self update`, `self use` and the automatic updates work as below. A
+program still running from a version (a chat, a server) keeps it: that
+version is removed only once nothing uses it. Running the script again
+installs the target release the same way, and does nothing when you are
+already on it. The overrides are those above, set with `$env:NAME = 'value'`
+before running (`BASERT_INSTALL_DIR` defaults to `%USERPROFILE%\.basert`, and
+`BASERT_NO_MODIFY_PATH` leaves the user `PATH` as it is), and
+`BASERT_RELEASES`: a release listing in GitHub's form, a URL or a file, read in
+place of GitHub's (a mirror's; `basert self update` reads it too).
+
 ## Package managers
 
 Each release is also published to these registries, for the same three
