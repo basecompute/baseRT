@@ -76,6 +76,10 @@ which are missing ([details](docs/getting-started/installation.md#the-npu-on-amd
 curl -LsSf https://basecompute.co/install.sh | sh
 ```
 
+On Windows with an AMD Strix GPU (from 0.6.0), in PowerShell:
+`irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex`
+([details](docs/getting-started/installation.md#windows-from-060)).
+
 This installs the prebuilt engine for your platform and the `basert` CLI to
 `~/.basert` and adds it to your `PATH`. Restart your shell afterward (or
 `export PATH="$HOME/.basert:$PATH"`). basert keeps itself and Superfluid up
