@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-05",
+  "updated": "2026-12-10",
   "models": [
     {
       "id": "basecompute/Inkling-2-Mini",
@@ -2025,6 +2025,36 @@
       "source_repo": "RadixArk/Qwen3.8-27B-DSpark",
       "speculator_for": "basecompute/Qwen3.8-27B",
       "speculator_rank": 2
+    },
+    {
+      "id": "basecompute/Qwen4-35B-A3B-DFlash2",
+      "hf_repo": "basecompute/Qwen4-35B-A3B-DFlash2",
+      "file": "Qwen4-35B-A3B-DFlash2-F16.base",
+      "revision": "main",
+      "arch": "dflash",
+      "quant": "default-f16",
+      "size": 790679552,
+      "sha256": "d4028b6d723a450a2377d145e7e257ec4b5783532d3b79eb9028b946cddc154e",
+      "backend": "metal",
+      "speculator": "dflash",
+      "source_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "speculator_for": "basecompute/Qwen4-35B-A3B",
+      "speculator_rank": 1
+    },
+    {
+      "id": "basecompute/Qwen4-35B-A3B-DFlash2",
+      "hf_repo": "basecompute/Qwen4-35B-A3B-DFlash2",
+      "file": "Qwen4-35B-A3B-DFlash2-Q4.base",
+      "revision": "main",
+      "arch": "dflash",
+      "quant": "default-q4",
+      "size": 421384192,
+      "sha256": "e1c05d65d10fbba7937125bd64b3d467248722b8b4e51a3bc4db608269afb54c",
+      "backend": "metal",
+      "speculator": "dflash",
+      "source_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "speculator_for": "basecompute/Qwen4-35B-A3B",
+      "speculator_rank": 1
     },
     {
       "id": "basecompute/gemma-4-12b-it-DFlash",
