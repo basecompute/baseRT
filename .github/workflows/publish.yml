@@ -26,8 +26,9 @@ name: Publish packages
 # v* tags; PyPI trusted publisher for basert (this repository, publish.yml,
 # environment pypi); secrets NPM_TOKEN (npm), CARGO_REGISTRY_TOKEN (crates)
 # and HOMEBREW_TAP_TOKEN (homebrew: Contents and Pull requests write on the
-# tap); the self-hosted GB10 and Strix Halo (rocm-gfx1151) runners made
-# available to this repository; then PUBLISH_ENABLED.
+# tap); the self-hosted GB10, Strix Halo (rocm-gfx1151) and Windows Strix
+# Halo (rocm-gfx1151-windows) runners made available to this repository;
+# then PUBLISH_ENABLED.
 #
 # Actions are pinned to commits and tools to exact versions: the upload jobs
 # hold publishing rights.
@@ -70,6 +71,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       upload: ${{ steps.plan.outputs.upload }}
       rocm: ${{ steps.plan.outputs.rocm }}
+      windows: ${{ steps.plan.outputs.windows }}
       engines: ${{ steps.registries.outputs.engines }}
       pypi: ${{ steps.registries.outputs.pypi }}
       npm: ${{ steps.registries.outputs.npm }}
@@ -142,6 +144,19 @@ jobs:
             echo "rocm=false" >> "$GITHUB_OUTPUT"
             echo "::notice::$TAG has no $rocm_bundle: no Linux x86-64 (ROCm) packages this run."
           fi
+          # The Windows bundle is optional the same way (its runner may be off).
+          windows_bundle="basert-engine-windows-x64-rocm-$V.tar.gz"
+          windows=false
+          for asset in $assets; do
+            if [ "$asset" = "$windows_bundle" ]; then windows=true; fi
+          done
+          if [ "$windows" = true ]; then
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG carries $windows_bundle: the Windows x86-64 (ROCm) packages are part of this run."
+          else
+            echo "windows=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG has no $windows_bundle: no Windows x86-64 (ROCm) packages this run."
+          fi
           # The commit the tag names: the peeled line for an annotated tag, else the tag's own.
           tagged=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" "refs/tags/$TAG^{}" \
             | sort -k2 | tail -n 1 | cut -f1)
@@ -165,6 +180,7 @@ jobs:
           V: ${{ steps.plan.outputs.version }}
           UPLOAD: ${{ steps.plan.outputs.upload }}
           ROCM: ${{ steps.plan.outputs.rocm }}
+          WINDOWS: ${{ steps.plan.outputs.windows }}
         run: |
           set -euo pipefail
           set -f # the file name patterns below are matched, not expanded
@@ -190,6 +206,10 @@ jobs:
           if [ "$ROCM" = true ]; then
             wheels="$wheels basert-$V-py3-none-manylinux_*_x86_64.whl"
             engines="$engines basert-linux-x64-rocm"
+          fi
+          if [ "$WINDOWS" = true ]; then
+            wheels="$wheels basert-$V-py3-none-win_amd64.whl"
+            engines="$engines basert-win32-x64-rocm"
           fi
           echo "engines=$engines" >> "$GITHUB_OUTPUT" # the npm job publishes these
           pypi_has() {
@@ -486,6 +506,106 @@ jobs:
             ./consumer
           done
 
+  # The Windows Strix Halo (rocm-gfx1151-windows): Windows 11 with AMD's GPU
+  # driver (its HIP runtime), the HIP SDK (hipBLAS / hipBLASLt), Visual Studio
+  # Build Tools and Rust. Self-hosted and offline while booked, like the
+  # Linux one; its label must stay out of workflows pull requests run.
+  test-windows:
+    name: Test on Windows x86-64 (ROCm)
+    needs: [plan, build]
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: [self-hosted, Windows, X64, rocm-gfx1151-windows]
+    defaults:
+      run:
+        # Windows PowerShell 5.1, which every Windows 11 has (the runner has
+        # no PowerShell 7).
+        shell: powershell
+    env:
+      # `serve --help` must not install superfluid on the shared machine.
+      BASERT_SUPERFLUID_AUTO_INSTALL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/out
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: pip install basert
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv venv
+          $whl = Get-ChildItem out/wheels/*win_amd64.whl
+          venv\Scripts\pip install --quiet $whl.FullName
+          if ($LASTEXITCODE) { exit 1 }
+          venv\Scripts\basert --version
+          if ($LASTEXITCODE) { exit 1 }
+          venv\Scripts\basert chat --help | Select-Object -First 3   # the launcher finds basert-chat.exe
+          venv\Scripts\basert serve --help | Select-Object -First 3
+          # The wheel's own engine, not one installed elsewhere on the machine.
+          venv\Scripts\python -c "import baseRT; p = baseRT._find_library(); assert '\\_engine\\' in p, p; print(p)"
+          if ($LASTEXITCODE) { exit 1 }
+          venv\Scripts\python -c "import ctypes, baseRT; f = baseRT._get_lib().baseRT_version_string; f.restype = ctypes.c_char_p; print('engine', f().decode())"
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: npm install @basecompute/basert
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory npm-test | Out-Null
+          Set-Location npm-test
+          npm init -y | Out-Null
+          $tgz = (Get-ChildItem ../out/npm/basecompute-basert-win32-x64-rocm-*.tgz, ../out/npm/basecompute-basert-[0-9]*.tgz).FullName
+          npm install $tgz --no-audit --no-fund
+          if ($LASTEXITCODE) { exit 1 }
+          npx basert --version
+          if ($LASTEXITCODE) { exit 1 }
+          npx basert serve --help | Select-Object -First 3
+          # Only the engine's own refusal of a missing model proves it loaded.
+          node -e "const { BaseRTModel } = require('@basecompute/basert'); const expected = 'Failed to load model: Failed to open model: /nonexistent.base'; try { new BaseRTModel('/nonexistent.base'); } catch (e) { if (!e.message.startsWith(expected)) throw e; console.log('engine loaded:', e.message); process.exit(0); } throw new Error('a model that does not exist loaded');"
+          if ($LASTEXITCODE) { exit 1 }
+
+      # A C program links each installed engine through its import library
+      # (baseRT.lib) and, with the engine folder on PATH, starts.
+      - name: Link a program against the installed engines
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Content consumer.c "#include <stdio.h>`nconst char *baseRT_version_string(void);`nint main(void) { return puts(baseRT_version_string()) < 0; }`n"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $wheelEngine = Split-Path (venv\Scripts\python -c "import baseRT; print(baseRT._find_library())")
+          # A batch file, not `cmd /c "..."`: Windows PowerShell 5.1 passes a
+          # quoted path with spaces to cmd mangled.
+          Set-Content -Encoding ASCII link.cmd "@call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul`r`n@cl /nologo consumer.c /Fe:consumer.exe /link `"/LIBPATH:%~1`" baseRT.lib`r`n"
+          foreach ($engine in $wheelEngine, "$PWD\npm-test\node_modules\@basecompute\basert-win32-x64-rocm\engine") {
+            cmd /c link.cmd $engine
+            if ($LASTEXITCODE) { exit 1 }
+            $env:PATH = "$engine;$env:PATH"
+            .\consumer.exe
+            if ($LASTEXITCODE) { exit 1 }
+          }
+
+      # crates.io carries source: `cargo install basert-cli` builds the CLI
+      # with MSVC on the user's machine.
+      - name: The crates build on Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python packaging/crates/stage.py "$env:RUNNER_TEMP\crates"
+          if ($LASTEXITCODE) { exit 1 }
+          Set-Location "$env:RUNNER_TEMP\crates\cli"
+          cargo build --workspace --release
+          if ($LASTEXITCODE) { exit 1 }
+          .\target\release\basert.exe --version
+          if ($LASTEXITCODE) { exit 1 }
+
   crates-check:
     name: Verify crates
     needs: plan
@@ -508,15 +628,17 @@ jobs:
 
   # --- uploads: only when the plan says so -----------------------------------
 
-  # test-rocm is skipped for a release without the ROCm bundle, and a skipped
-  # need would skip this job too, so the test results are checked here.
+  # test-rocm and test-windows are skipped for a release without their
+  # bundles, and a skipped need would skip this job too, so the test results
+  # are checked here.
   pypi:
     name: Publish to PyPI
-    needs: [plan, test-macos, test-linux, test-rocm]
+    needs: [plan, test-macos, test-linux, test-rocm, test-windows]
     if: >-
       ${{ !cancelled() && needs.plan.outputs.upload == 'true' && needs.plan.outputs.pypi == 'true'
       && needs.test-macos.result == 'success' && needs.test-linux.result == 'success'
-      && (needs.test-rocm.result == 'success' || (needs.plan.outputs.rocm == 'false' && needs.test-rocm.result == 'skipped')) }}
+      && (needs.test-rocm.result == 'success' || (needs.plan.outputs.rocm == 'false' && needs.test-rocm.result == 'skipped'))
+      && (needs.test-windows.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.test-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -535,15 +657,17 @@ jobs:
           # upload would stop at the first wheel already there. Step over it.
           skip-existing: true
 
-  # test-rocm is skipped for a release without the ROCm bundle, and a skipped
-  # need would skip this job too, so the test results are checked here.
+  # test-rocm and test-windows are skipped for a release without their
+  # bundles, and a skipped need would skip this job too, so the test results
+  # are checked here.
   npm:
     name: Publish to npm
-    needs: [plan, test-macos, test-linux, test-rocm]
+    needs: [plan, test-macos, test-linux, test-rocm, test-windows]
     if: >-
       ${{ !cancelled() && needs.plan.outputs.upload == 'true' && needs.plan.outputs.npm == 'true'
       && needs.test-macos.result == 'success' && needs.test-linux.result == 'success'
-      && (needs.test-rocm.result == 'success' || (needs.plan.outputs.rocm == 'false' && needs.test-rocm.result == 'skipped')) }}
+      && (needs.test-rocm.result == 'success' || (needs.plan.outputs.rocm == 'false' && needs.test-rocm.result == 'skipped'))
+      && (needs.test-windows.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.test-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     environment:
       name: npm
@@ -577,15 +701,17 @@ jobs:
             fi
           done
 
-  # test-rocm is skipped for a release without the ROCm bundle, and a skipped
-  # need would skip this job too, so the test results are checked here.
+  # test-rocm and test-windows are skipped for a release without their
+  # bundles, and a skipped need would skip this job too, so the test results
+  # are checked here.
   crates:
     name: Publish to crates.io
-    needs: [plan, crates-check, test-macos, test-linux, test-rocm]
+    needs: [plan, crates-check, test-macos, test-linux, test-rocm, test-windows]
     if: >-
       ${{ !cancelled() && needs.plan.outputs.upload == 'true' && needs.plan.outputs.crates == 'true'
       && needs.test-macos.result == 'success' && needs.test-linux.result == 'success'
       && (needs.test-rocm.result == 'success' || (needs.plan.outputs.rocm == 'false' && needs.test-rocm.result == 'skipped'))
+      && (needs.test-windows.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.test-windows.result == 'skipped'))
       && needs.crates-check.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     environment:
