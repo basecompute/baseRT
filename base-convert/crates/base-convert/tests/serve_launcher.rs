@@ -4,6 +4,10 @@
 //! engine, replaces one that cannot, and execs it with the C++ server's
 //! command line translated to superfluid's.
 
+// The fake releases are shell scripts and the layout is symbolic links:
+// Unix only, as the Windows `basert self` and `serve` paths are elsewhere.
+#![cfg(unix)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

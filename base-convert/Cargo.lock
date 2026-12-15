@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "base-arch"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "base-awq"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "base-convert"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-arch",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "base-format"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "base-hub"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",
@@ -233,11 +233,12 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "base-quant"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",
@@ -249,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "base-readers"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",
@@ -263,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "base-sign"
-version = "0.5.10"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base-format",

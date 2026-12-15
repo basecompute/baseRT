@@ -1,8 +1,9 @@
 # @basecompute/basert
 
 Fast local LLM inference on Apple Silicon (Metal), NVIDIA GB10 / DGX Spark
-(CUDA) and AMD Strix Halo / Strix Point (ROCm). This package installs the
-`basert` CLI, the prebuilt engine, and the Node.js / TypeScript bindings.
+(CUDA) and AMD Strix Halo / Strix Point (ROCm, on Linux and Windows). This
+package installs the `basert` CLI, the prebuilt engine, and the Node.js /
+TypeScript bindings.
 
 ```sh
 npm install -g @basecompute/basert   # the CLI
@@ -15,12 +16,15 @@ Requires Node 18+, and one of:
 - Linux/arm64 with an NVIDIA GPU and the CUDA 13 runtime (cuBLAS);
 - Linux/x64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU and
   the ROCm 10 runtime in `/opt/rocm/core-10.0`
-  (`sudo apt install amdrocm-blas10.0-gfx1151`, or `-gfx1150`).
+  (`sudo apt install amdrocm-blas10.0-gfx1151`, or `-gfx1150`);
+- Windows 11/x64 (from 0.6.0) with an AMD Strix Halo or Strix Point GPU and
+  AMD's display driver (AMD Software: Adrenalin Edition). The package carries
+  the AMD maths libraries the engine uses; AMD's HIP SDK is not needed.
 
 npm installs only the engine for your platform
-(`@basecompute/basert-darwin-arm64`, `@basecompute/basert-linux-arm64-cuda` or
-`@basecompute/basert-linux-x64-rocm`), so don't install with
-`--omit=optional`.
+(`@basecompute/basert-darwin-arm64`, `@basecompute/basert-linux-arm64-cuda`,
+`@basecompute/basert-linux-x64-rocm` or `@basecompute/basert-win32-x64-rocm`),
+so don't install with `--omit=optional`.
 
 ## CLI
 

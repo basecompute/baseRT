@@ -628,8 +628,7 @@ pub fn run(rest: &[String]) -> Result<()> {
     // The server keeps the start's hold on its superfluid, so no install
     // swaps it under the server.
     serving.hold_through_exec();
-    use std::os::unix::process::CommandExt;
-    let err = command.exec();
+    let err = base_hub::os::replace_process(&mut command);
     Err(err).with_context(|| format!("launching {}", binary.display()))
 }
 
@@ -793,8 +792,9 @@ pub(crate) fn state_dir() -> Result<PathBuf> {
         .join("serve"))
 }
 
-/// Where libbaseRT is, for superfluid's basert worker: `None` when `$BASERT_LIB`
-/// names it (superfluid reads that itself), else beside this launcher (the
+/// Where libbaseRT is (`baseRT.dll` on Windows), for superfluid's basert
+/// worker: `None` when `$BASERT_LIB` names it (superfluid reads that
+/// itself), else beside this launcher (the
 /// release bundle), in `../lib` (the SDK bundle), or in `build/` of the source
 /// tree this launcher was built in.
 pub(crate) fn engine_dir() -> Result<Option<PathBuf>> {
@@ -814,11 +814,13 @@ pub(crate) fn engine_dir() -> Result<Option<PathBuf>> {
             .map(|a| a.join("build")),
     );
     for candidate in candidates {
-        if ["libbaseRT.dylib", "libbaseRT.so"]
+        if ["libbaseRT.dylib", "libbaseRT.so", "baseRT.dll"]
             .iter()
             .any(|name| candidate.join(name).exists())
         {
-            return Ok(Some(std::fs::canonicalize(&candidate).unwrap_or(candidate)));
+            return Ok(Some(base_hub::os::plain_path(
+                std::fs::canonicalize(&candidate).unwrap_or(candidate),
+            )));
         }
     }
     bail!(

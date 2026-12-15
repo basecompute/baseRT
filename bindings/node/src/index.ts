@@ -48,6 +48,7 @@ const ENGINE_PACKAGES: Record<string, string> = {
   "darwin-arm64": "@basecompute/basert-darwin-arm64",
   "linux-arm64": "@basecompute/basert-linux-arm64-cuda",
   "linux-x64": "@basecompute/basert-linux-x64-rocm",
+  "win32-x64": "@basecompute/basert-win32-x64-rocm",
 };
 
 function enginePackageDir(): string | undefined {
@@ -74,6 +75,7 @@ function resolveLibPath(): string {
     path.resolve(here, "..", "..", "..", "build"), // bindings/node/{dist,src} -> repo/build
     path.resolve(here, "..", "..", "build"),
     installDir, // install.sh
+    path.join(installDir, "versions", "current"), // install.ps1 (Windows: no links at the top)
     "/opt/homebrew/opt/basert/libexec", // brew, macOS
     "/home/linuxbrew/.linuxbrew/opt/basert/libexec", // brew, Linux
     path.resolve(process.cwd(), "build"),
@@ -89,7 +91,7 @@ function resolveLibPath(): string {
     }
   }
   throw new Error(
-    `Cannot find ${names.join(" / ")}. Install the engine (npm install @basecompute/basert, brew install basecompute/tap/basert, or install.sh), set BASERT_LIB_PATH, or build with \`make shared\`. Looked in:\n  ${tried.join(
+    `Cannot find ${names.join(" / ")}. Install the engine (npm install @basecompute/basert, brew install basecompute/tap/basert, install.sh or install.ps1), set BASERT_LIB_PATH, or build with \`make shared\`. Looked in:\n  ${tried.join(
       "\n  "
     )}`
   );
@@ -585,9 +587,38 @@ interface BaseRTLib {
 
 let _lib: BaseRTLib | null = null;
 
+/**
+ * On Windows without AMD's display driver, what to say; else undefined. The
+ * engine links the HIP runtime the driver installs in System32
+ * (amdhip64_7.dll); without it Windows refuses baseRT.dll naming neither.
+ */
+export function windowsDriverHint(
+  platform: string = process.platform,
+  systemRoot: string | undefined = process.env.SystemRoot
+): string | undefined {
+  if (platform !== "win32") return undefined;
+  const system32 = path.join(systemRoot || "C:\\Windows", "System32");
+  if (fs.existsSync(path.join(system32, "amdhip64_7.dll"))) return undefined;
+  return (
+    "BaseRT's engine on Windows needs AMD's display driver (AMD Software: Adrenalin Edition), " +
+    `which installs the HIP runtime, amdhip64_7.dll; ${system32} has none. ` +
+    "Install or update it from https://www.amd.com/en/support."
+  );
+}
+
+function loadEngine(libPath: string): ReturnType<typeof koffi.load> {
+  try {
+    return koffi.load(libPath);
+  } catch (e) {
+    const hint = windowsDriverHint();
+    if (hint) throw new Error(`${(e as Error).message}\n${hint}`);
+    throw e;
+  }
+}
+
 function lib(): BaseRTLib {
   if (_lib) return _lib;
-  const k = koffi.load(resolveLibPath());
+  const k = loadEngine(resolveLibPath());
   const out = "_Out_";
   void out;
   // Built into a local and published to _lib only once every check below has

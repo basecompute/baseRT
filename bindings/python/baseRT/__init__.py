@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-__version__ = "0.5.10"
+__version__ = "0.6.0"
 
 # ---------------------------------------------------------------------------
 # Library loading
@@ -42,10 +42,11 @@ def _lib_names() -> list[str]:
 
 
 def _installed_engine_dirs() -> list[Path]:
-    """Where install.sh and Homebrew put the prebuilt engine."""
+    """Where install.sh, install.ps1 and Homebrew put the prebuilt engine."""
     install_dir = os.environ.get("BASERT_INSTALL_DIR") or str(Path.home() / ".basert")
     return [
         Path(install_dir),                                      # install.sh
+        Path(install_dir) / "versions" / "current",             # install.ps1 (Windows: no links at the top)
         Path("/opt/homebrew/opt/basert/libexec"),               # brew, macOS
         Path("/home/linuxbrew/.linuxbrew/opt/basert/libexec"),  # brew, Linux
     ]
@@ -81,14 +82,39 @@ def _find_library() -> str:
 
     raise OSError(
         f"Cannot find {' / '.join(names)}. Install the engine (`pip install "
-        "basert`, `brew install basecompute/tap/basert`, or install.sh), set BASERT_LIB_PATH, "
+        "basert`, `brew install basecompute/tap/basert`, install.sh or install.ps1), set BASERT_LIB_PATH, "
         "or build with `make shared`."
+    )
+
+
+def _windows_driver_hint() -> Optional[str]:
+    """On Windows without AMD's display driver, what to say; else None.
+
+    The engine links the HIP runtime the driver installs in System32
+    (amdhip64_7.dll); without it Windows refuses baseRT.dll with "could not
+    find module (or one of its dependencies)", naming neither.
+    """
+    if sys.platform != "win32":
+        return None
+    system32 = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
+    if (system32 / "amdhip64_7.dll").is_file():
+        return None
+    return (
+        "BaseRT's engine on Windows needs AMD's display driver (AMD Software: "
+        "Adrenalin Edition), which installs the HIP runtime, amdhip64_7.dll; "
+        f"{system32} has none. Install or update it from https://www.amd.com/en/support."
     )
 
 
 def _load_lib() -> ctypes.CDLL:
     path = _find_library()
-    return ctypes.CDLL(path)
+    try:
+        return ctypes.CDLL(path)
+    except OSError as e:
+        hint = _windows_driver_hint()
+        if hint:
+            raise OSError(f"{e}\n{hint}") from e
+        raise
 
 
 _lib: Optional[ctypes.CDLL] = None

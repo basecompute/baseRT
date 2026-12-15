@@ -1069,10 +1069,14 @@ fn bundled_computearena_harness(
 /// has no runtime binary: it runs superfluid (`crate::serve`). On success the
 /// current process is replaced (`exec`), so this only returns on failure.
 pub fn dispatch_external(argv: Vec<String>) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-
     let (cmd, rest) = argv.split_first().context("no command given")?;
     let is_computearena = cmd == "computearena";
+    // Before anything is pulled for it: an engine command on a Windows
+    // machine without AMD's display driver would stop at Windows' own
+    // dialog, which names only a DLL.
+    if (cmd == "serve" || RUNTIME_COMMANDS.contains(&cmd.as_str())) && !asks_for_help(rest) {
+        check_hip_runtime()?;
+    }
     let (candidates, rest) = if is_computearena {
         // ComputeArena is independently distributed and owns runtime
         // selection. Preserve its arguments and select the BaseRT adapter —
@@ -1116,7 +1120,7 @@ pub fn dispatch_external(argv: Vec<String>) -> Result<()> {
     let mut targets: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &exe_dir {
         for name in &candidates {
-            let p = dir.join(name);
+            let p = dir.join(base_hub::os::exe_name(name));
             if p.is_file() {
                 targets.push(p);
             }
@@ -1131,7 +1135,7 @@ pub fn dispatch_external(argv: Vec<String>) -> Result<()> {
         if let Some(harness) = &bundled_harness {
             command.env(COMPUTEARENA_HARNESS_ENV, harness);
         }
-        let err = command.exec();
+        let err = base_hub::os::replace_process(&mut command);
         if err.kind() != std::io::ErrorKind::NotFound {
             return Err(err).with_context(|| format!("launching {}", target.display()));
         }
@@ -1157,6 +1161,49 @@ pub fn dispatch_external(argv: Vec<String>) -> Result<()> {
 /// to shape the not-found error above; dispatch itself is name-driven, so
 /// commands absent from this list (or from `basert --help`) still dispatch.
 const RUNTIME_COMMANDS: [&str; 5] = ["chat", "complete", "bench", "transcribe", "profile"];
+
+/// The HIP runtime the Windows engine links, which AMD's display driver
+/// (AMD Software: Adrenalin Edition) installs in System32. AMD's HIP SDK is
+/// not needed: the bundle carries the maths libraries it would add.
+const HIP_RUNTIME_DLL: &str = "amdhip64_7.dll";
+
+/// Whether `args` only asks a command for its help or version, which needs
+/// no engine.
+fn asks_for_help(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"))
+}
+
+/// What to say when `system_root` (Windows' `%SystemRoot%`) has no HIP
+/// runtime in System32; None when it has, or when the root is unknown (the
+/// engine then says what it lacks itself).
+fn missing_hip_runtime(system_root: Option<&Path>) -> Option<String> {
+    let system32 = system_root?.join("System32");
+    if system32.join(HIP_RUNTIME_DLL).is_file() {
+        return None;
+    }
+    Some(format!(
+        "BaseRT's engine on Windows needs AMD's display driver (AMD Software: \
+         Adrenalin Edition), which installs the HIP runtime, {HIP_RUNTIME_DLL}; \
+         {} has none.\n\
+         Install or update the driver from https://www.amd.com/en/support, then \
+         run this again. BaseRT runs on AMD Strix Halo and Strix Point GPUs.",
+        system32.display()
+    ))
+}
+
+/// On Windows, fail with [`missing_hip_runtime`]'s message when AMD's display
+/// driver is missing; elsewhere nothing.
+pub(crate) fn check_hip_runtime() -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    match missing_hip_runtime(root.as_deref()) {
+        Some(message) => bail!(message),
+        None => Ok(()),
+    }
+}
 
 pub fn cmd_pull(args: PullArgs) -> Result<()> {
     let reg = MergedRegistry::load()?;
@@ -2452,7 +2499,10 @@ fn link_into_snapshot(snapshot: &Path, filename: &str, src: &Path) -> Result<()>
         if same {
             return Ok(());
         }
-        if !meta.file_type().is_symlink() {
+        // A pointer is a symbolic link on Unix and a hard link (or a copy)
+        // on Windows, where only the first is told apart from a file the
+        // user put there: there an existing pointer is replaced.
+        if cfg!(unix) && !meta.file_type().is_symlink() {
             bail!(
                 "{} exists and is not the fetched {}",
                 pointer.display(),
@@ -2466,7 +2516,7 @@ fn link_into_snapshot(snapshot: &Path, filename: &str, src: &Path) -> Result<()>
     if let Some(parent) = pointer.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::os::unix::fs::symlink(src, &pointer)
+    base_hub::os::link_file(src, &pointer)
         .with_context(|| format!("linking {} -> {}", pointer.display(), src.display()))
 }
 
@@ -2720,6 +2770,41 @@ pub fn cmd_catalog_manifest(bundle: PathBuf) -> Result<()> {
 mod tests {
     use super::*;
     use base_hub::fetch::MockFetcher;
+
+    #[test]
+    fn a_windows_root_without_the_hip_runtime_is_told_to_install_amds_driver() {
+        let root = tempfile::tempdir().unwrap();
+        let system32 = root.path().join("System32");
+        std::fs::create_dir(&system32).unwrap();
+        let said = missing_hip_runtime(Some(root.path())).expect("no amdhip64_7.dll: a message");
+        assert!(said.contains("amdhip64_7.dll"), "{said}");
+        assert!(said.contains("https://www.amd.com/en/support"), "{said}");
+        assert!(said.contains(&system32.display().to_string()), "{said}");
+        assert!(
+            !said.contains("HIP SDK"),
+            "the SDK is not what is missing: {said}"
+        );
+        std::fs::write(system32.join("amdhip64_7.dll"), b"MZ").unwrap();
+        assert_eq!(missing_hip_runtime(Some(root.path())), None);
+        // An older driver's runtime is not the one the engine links.
+        std::fs::remove_file(system32.join("amdhip64_7.dll")).unwrap();
+        std::fs::write(system32.join("amdhip64_6.dll"), b"MZ").unwrap();
+        assert!(missing_hip_runtime(Some(root.path())).is_some());
+        assert_eq!(
+            missing_hip_runtime(None),
+            None,
+            "no %SystemRoot%: the engine says"
+        );
+    }
+
+    #[test]
+    fn help_and_version_need_no_engine() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(asks_for_help(&a(&["--help"])));
+        assert!(asks_for_help(&a(&["model", "-h"])));
+        assert!(asks_for_help(&a(&["--version"])));
+        assert!(!asks_for_help(&a(&["gemma-4-E2B", "--prompt", "hi"])));
+    }
 
     #[test]
     fn a_pulled_snapshot_is_a_drafter_sidecar_by_what_its_config_names() {
@@ -4546,7 +4631,7 @@ mod tests {
             std::fs::create_dir_all(&snap).unwrap();
             let blob = blobs.join(format!("etag-{filename}"));
             std::fs::write(&blob, bytes).unwrap();
-            std::os::unix::fs::symlink(&blob, snap.join(filename)).unwrap();
+            base_hub::os::link_file(&blob, &snap.join(filename)).unwrap();
         }
     }
 
@@ -4711,6 +4796,8 @@ mod tests {
     /// Serves small files from `snapshots/main/` but large ones as bare
     /// `blobs/` paths with no snapshot pointer — the shape `HfFetcher`'s
     /// resumable range path returns.
+    // Only the Unix-only snapshot test builds one.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct BlobFetcher {
         root: PathBuf,
     }
@@ -4737,6 +4824,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // a dangling symbolic link stands for an earlier pull's pointer
     fn download_source_links_blob_only_files_into_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let snap = tmp.path().join("snapshots").join("main");
@@ -4776,6 +4864,7 @@ mod tests {
     // The source path here is deliberately relative to the crate's CWD; no
     // chdir, so this stays safe under the parallel test runner.
     #[test]
+    #[cfg(unix)] // the pointer is a symbolic link (a hard link on Windows has no target to read)
     fn link_into_snapshot_absolutises_a_relative_source() {
         let rel_dir = Path::new("target").join("link-into-snapshot-relative-src");
         std::fs::create_dir_all(&rel_dir).unwrap();

@@ -64,13 +64,17 @@ fn main() {
         Ok(dir) => PathBuf::from(dir),
         Err(_) => {
             let mut candidates = vec![checkout.join("build")];
-            match env::var_os("BASERT_INSTALL_DIR") {
-                Some(dir) => candidates.push(PathBuf::from(dir)),
-                None => {
-                    if let Some(home) = env::var_os("HOME") {
-                        candidates.push(PathBuf::from(home).join(".basert"));
-                    }
-                }
+            // install.sh's ~/.basert; install.ps1's %USERPROFILE%\.basert,
+            // whose engine is in versions\current (no links at the top).
+            let install = env::var_os("BASERT_INSTALL_DIR").map(PathBuf::from).or_else(|| {
+                env::var_os("HOME")
+                    .or_else(|| env::var_os("USERPROFILE"))
+                    .map(|home| PathBuf::from(home).join(".basert"))
+            });
+            if let Some(dir) = install {
+                let current = dir.join("versions").join("current");
+                candidates.push(dir);
+                candidates.push(current);
             }
             candidates.push(PathBuf::from("/opt/homebrew/opt/basert/libexec"));
             candidates.push(PathBuf::from(
@@ -83,7 +87,7 @@ fn main() {
                 .unwrap_or_else(|| {
                     panic!(
                         "BaseRT engine library ({}) not found. Install the engine \
-                         (`brew install basecompute/tap/basert` or install.sh), set BASERT_LIB_DIR, \
+                         (`brew install basecompute/tap/basert`, install.sh or install.ps1), set BASERT_LIB_DIR, \
                          or build with `make shared`. Looked in: {:?}",
                         wanted, candidates
                     )

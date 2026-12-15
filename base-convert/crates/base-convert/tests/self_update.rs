@@ -6,6 +6,10 @@
 //! script that serves one engine ABI number and reads the engine's from its
 //! header.
 
+// The fake releases are shell scripts and the layout is symbolic links:
+// Unix only, as the Windows `basert self` and `serve` paths are elsewhere.
+#![cfg(unix)]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;

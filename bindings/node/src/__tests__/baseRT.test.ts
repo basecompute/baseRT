@@ -18,7 +18,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import koffi from "koffi";
-import { BaseRTModel, __internal, type SamplingConfig } from "../index";
+import { BaseRTModel, __internal, windowsDriverHint, type SamplingConfig } from "../index";
 
 const {
   ModelConfigC,
@@ -308,5 +308,24 @@ describeIfCC("mixed-version engine (previous BaseRTModelConfig layout)", () => {
     expect(() => new BaseRTModel("any.base")).toThrow(/layout drift/);
     // The refused library was not cached as a half-checked table.
     expect(() => new BaseRTModel("any.base")).toThrow(/layout drift/);
+  });
+});
+
+describe("Windows: what a load says when AMD's display driver is missing", () => {
+  test("names the HIP runtime and AMD's driver page when System32 has no amdhip64_7.dll", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "basert-sysroot-"));
+    fs.mkdirSync(path.join(root, "System32"));
+    const hint = windowsDriverHint("win32", root);
+    expect(hint).toContain("amdhip64_7.dll");
+    expect(hint).toContain("https://www.amd.com/en/support");
+    expect(hint).toContain(path.join(root, "System32"));
+    fs.writeFileSync(path.join(root, "System32", "amdhip64_7.dll"), "MZ");
+    expect(windowsDriverHint("win32", root)).toBeUndefined();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test("says nothing elsewhere", () => {
+    expect(windowsDriverHint("linux", "/nonexistent")).toBeUndefined();
+    expect(windowsDriverHint("darwin", undefined)).toBeUndefined();
   });
 });

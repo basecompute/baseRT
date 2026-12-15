@@ -13,6 +13,7 @@ the scripts read.
 from __future__ import annotations
 
 import fnmatch
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -43,6 +44,7 @@ FORMULA = ROOT / "packaging" / "update-formula.sh"
 # The open repo's own files: install.sh and the workflows are not in the
 # engine repository's copy of this tree.
 INSTALL_SH = ROOT / "install.sh"
+INSTALL_PS1 = ROOT / "install.ps1"
 WORKFLOWS = ROOT / ".github" / "workflows"
 IN_ENGINE_REPO = (ROOT / "tools" / "sync_public.py").exists()
 sys.path.insert(0, str(ROOT / "packaging"))
@@ -96,9 +98,37 @@ def elf(needed: list[str], soname: str | None = None, machine: int = AARCH64, ta
     return (ehdr + load + dynamic + strtab).ljust(dyn_off, b"\0") + dyn + tail
 
 
+def pe(imports: list[str], delay: list[str] = (), machine: int = 0x8664) -> bytes:
+    """A PE32+ file for `machine` whose one section holds an import directory
+    naming `imports` and a delay-load directory naming `delay`."""
+    rva, off = 0x1000, 0x200
+    imp_size, del_size = 20 * (len(imports) + 1), (32 * (len(delay) + 1) if delay else 0)
+    blob, name_rvas = b"", []
+    for name in [*imports, *delay]:
+        name_rvas.append(rva + imp_size + del_size + len(blob))
+        blob += name.encode() + b"\0"
+    data = b"".join(struct.pack("<5I", 0, 0, 0, name_rvas[i], 0) for i in range(len(imports))) + b"\0" * 20
+    if delay:
+        data += b"".join(struct.pack("<8I", 1, name_rvas[len(imports) + j], 0, 0, 0, 0, 0, 0) for j in range(len(delay)))
+        data += b"\0" * 32
+    data += blob
+    dos = b"MZ" + b"\0" * 58 + struct.pack("<I", 64)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, 0x22)
+    opt = bytearray(240)
+    struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
+    struct.pack_into("<I", opt, 108, 16)  # NumberOfRvaAndSizes
+    struct.pack_into("<II", opt, 112 + 8 * 1, rva, imp_size)
+    if delay:
+        struct.pack_into("<II", opt, 112 + 8 * 13, rva + imp_size, del_size)
+    section = struct.pack("<8sIIIIIIHHI", b".idata", len(data), rva, len(data), off, 0, 0, 0, 0, 0x40000040)
+    return (dos + b"PE\0\0" + coff + bytes(opt) + section).ljust(off, b"\0") + data
+
+
 def bundle(path: Path, files: dict[str, bytes], links: dict[str, str]) -> None:
-    """Write a flat release-style tarball: `files` (in order) and symlinks."""
-    with tarfile.open(path, "w:gz") as tar:
+    """Write a flat release-style tarball: `files` (in order) and symlinks.
+    The gzip header's time is fixed, so the same contents always give the
+    same bytes (and checksum), as tests that build a release twice need."""
+    with gzip.GzipFile(path, "wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as tar:
         for name, data in files.items():
             info = tarfile.TarInfo(f"./{name}")
             info.size = len(data)
@@ -159,6 +189,31 @@ def release(folder: Path, v: str, rocm: bool = True) -> None:
         (folder / f"{tarball.name}.sha256").write_text(f"{sha}  {tarball.name}\n")
 
 
+WINDOWS_BUNDLE = "basert-engine-windows-x64-rocm"
+
+
+def windows_release(folder: Path, v: str) -> Path:
+    """The Windows bundle (and its .sha256) in `folder`, shaped like
+    windows_rocm.ps1 package's: no links, the engine DLL beside the programs."""
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {
+        "baseRT.dll": pe(["KERNEL32.dll", "amdhip64_7.dll"], delay=["hipblaslt.dll"]),
+        "baseRT.lib": b"!<arch>\n",
+        "baseRT_rocm_npu.dll": pe(["KERNEL32.dll", "xrt_coreutil.dll"]),
+        "basert.exe": pe(["KERNEL32.dll"]),
+        "basert-chat.exe": pe(["baseRT.dll", "KERNEL32.dll"]),
+        "baseRT_rocm_kernels.hsaco": OFFLOAD_BUNDLE,
+        "LICENSE": b"engine licence",
+        "NOTICE": b"engine notice",
+        "include/baseRT/baseRT.h": b"/* api */",
+    }
+    tarball = folder / f"{WINDOWS_BUNDLE}-{v}.tar.gz"
+    bundle(tarball, files, {})
+    sha = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    (folder / f"{tarball.name}.sha256").write_text(f"{sha}  {tarball.name}\n")
+    return tarball
+
+
 class StageEngineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -215,6 +270,29 @@ class StageEngineTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn("<manager>: <command>", run.stderr)
 
+    def test_a_windows_bundle_ships_as_it_is(self) -> None:
+        tarball = windows_release(self.tmp, "1.2.3")
+        dest = self.tmp / "engine"
+        run = subprocess.run(["sh", str(STAGE), str(tarball), str(dest), "npm: npm install --global @basecompute/basert@latest"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(
+            sorted(p.name for p in dest.iterdir()),
+            sorted(["LICENSE", "NOTICE", "baseRT.dll", "baseRT.lib", "baseRT_rocm_kernels.hsaco", "baseRT_rocm_npu.dll",
+                    "basert-chat.exe", "basert.exe", "installed-by"]),
+        )
+        self.assertEqual((dest / "installed-by").read_text(), "npm: npm install --global @basecompute/basert@latest\n")
+
+    def test_a_windows_bundle_without_its_launcher_is_refused(self) -> None:
+        run, _ = self.stage({"baseRT.dll": pe(["KERNEL32.dll"]), "basert-chat.exe": pe(["baseRT.dll"])}, {})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("basert.exe", run.stderr)
+
+    def test_a_windows_program_needing_a_dll_of_ours_the_bundle_lacks_is_refused(self) -> None:
+        run, _ = self.stage({"baseRT.dll": pe([], delay=["baseRT_rocm_npu.dll"]), "basert.exe": pe([])}, {})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("baseRT.dll needs baseRT_rocm_npu.dll", run.stderr)
+
     def test_the_library_also_ships_under_the_name_it_records(self) -> None:
         # A program linked against the library asks for its install name
         # (SONAME on Linux) at startup, so that name is a second real file.
@@ -261,7 +339,7 @@ class StageEngineTests(unittest.TestCase):
     def test_a_bundle_without_the_unversioned_name_is_refused(self) -> None:
         run, _ = self.stage({"libbaseRT.so.0.4.1": b"release", "basert": elf([])}, {})
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("libbaseRT.dylib or libbaseRT.so", run.stderr)
+        self.assertIn("libbaseRT.dylib, libbaseRT.so or baseRT.dll", run.stderr)
 
 
 class EngineLinkTests(unittest.TestCase):
@@ -310,6 +388,22 @@ class EngineLinkTests(unittest.TestCase):
             capture_output=True, text=True, check=True).stdout
         self.assertEqual(own("libbaseRT.dylib"), "libbaseRT.0.dylib\n")
         self.assertEqual(own("basert"), "")
+
+    def test_pe_imports_and_delay_loads_are_both_read(self) -> None:
+        self.write("baseRT.dll", pe(["KERNEL32.dll"], delay=["baseRT_rocm_npu.dll", "hipblaslt.dll"]))
+        self.write("basert-chat.exe", pe(["baseRT.dll", "amdhip64_7.dll"]))
+        self.assertEqual(missing_links(self.dir), [("baseRT.dll", "baseRT_rocm_npu.dll")])
+        self.write("baseRT_rocm_npu.dll", pe(["xrt_coreutil.dll"]))
+        self.assertEqual(missing_links(self.dir), [])
+
+    def test_a_dll_name_matches_without_case_as_windows_does(self) -> None:
+        self.write("baseRT.dll", pe(["KERNEL32.dll"]))
+        self.write("basert-chat.exe", pe(["BASERT.DLL"]))
+        self.assertEqual(missing_links(self.dir), [])
+
+    def test_pe_system_dlls_are_not_ours_to_ship(self) -> None:
+        self.write("basert.exe", pe(["KERNEL32.dll", "amdhip64_7.dll", "xrt_coreutil.dll"], delay=["hipblas.dll"]))
+        self.assertEqual(missing_links(self.dir), [])
 
     def test_elf_system_libraries_are_not_ours_to_ship(self) -> None:
         self.write("basert-chat", elf(["libcuda.so.1", "libcublas.so.13", "libstdc++.so.6"]))
@@ -518,6 +612,29 @@ class NpmBuildTests(unittest.TestCase):
         self.assertEqual((main["os"], main["cpu"]), (["darwin", "linux"], ["arm64"]))
         self.assertNotIn("@basecompute/basert-linux-x64-rocm", main["optionalDependencies"])
 
+    def test_the_windows_engine_is_an_x64_win32_package(self) -> None:
+        windows_release(self.bundles, self.VERSION)
+        run, out = self.build()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        v = self.VERSION
+        tgz = out / f"basecompute-basert-win32-x64-rocm-{v}.tgz"
+        win = self.manifest(tgz)
+        self.assertEqual((win["name"], win["os"], win["cpu"]), ("@basecompute/basert-win32-x64-rocm", ["win32"], ["x64"]))
+        self.assertNotIn("libc", win)
+        with tarfile.open(tgz) as tar:
+            engine = {m.name.split("/", 2)[2] for m in tar.getmembers() if m.name.startswith("package/engine/")}
+        self.assertTrue({"baseRT.dll", "baseRT.lib", "basert.exe", "baseRT_rocm_kernels.hsaco", "installed-by"} <= engine, engine)
+        main = self.manifest(out / f"basecompute-basert-{v}.tgz")
+        self.assertEqual((sorted(main["os"]), main["cpu"]), (["darwin", "linux", "win32"], ["arm64", "x64"]))
+        self.assertIn("@basecompute/basert-win32-x64-rocm", main["optionalDependencies"])
+
+    def test_a_release_without_the_windows_bundle_has_no_win32_package(self) -> None:
+        run, out = self.build()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("basert-win32-x64-rocm is not built", run.stdout)
+        main = self.manifest(out / f"basecompute-basert-{self.VERSION}.tgz")
+        self.assertNotIn("win32", main["os"])
+
     def test_the_cuda_bundle_is_never_optional(self) -> None:
         (self.bundles / f"basert-engine-linux-arm64-cuda-{self.VERSION}.tar.gz").unlink()
         run, _ = self.build()
@@ -558,6 +675,25 @@ class PlatformTagTests(unittest.TestCase):
             "baseRT_rocm_kernels.hsaco": OFFLOAD_BUNDLE,
         })
         self.assertEqual((run.returncode, run.stdout), (0, "manylinux_2_39_x86_64\n"), run.stderr)
+
+    def test_the_windows_engine_is_win_amd64(self) -> None:
+        run = self.tag({
+            "baseRT.dll": pe(["KERNEL32.dll"]),
+            "basert.exe": pe(["KERNEL32.dll"]),
+            "baseRT.lib": b"!<arch>\n",
+            "baseRT_rocm_kernels.hsaco": OFFLOAD_BUNDLE,
+        })
+        self.assertEqual((run.returncode, run.stdout), (0, "win_amd64\n"), run.stderr)
+
+    def test_a_windows_file_for_another_cpu_is_refused(self) -> None:
+        run = self.tag({"baseRT.dll": pe([], machine=0xAA64)})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("not x86-64", run.stderr)
+
+    def test_windows_files_beside_elf_ones_are_refused(self) -> None:
+        run = self.tag({"baseRT.dll": pe([]), "libbaseRT.so": elf([], machine=X86_64, tail=glibc(38))})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Windows files beside", run.stderr)
 
     def test_a_gpu_code_object_says_nothing_about_the_cpu(self) -> None:
         # A kernel file built for one GPU is an AMDGPU ELF code object.
@@ -684,6 +820,17 @@ class WheelBuildTests(unittest.TestCase):
         with zipfile.ZipFile(out / f"basert-{self.v}-py3-none-manylinux_2_39_x86_64.whl") as whl:
             engine = {n.split("/", 2)[2] for n in whl.namelist() if n.startswith("baseRT/_engine/")}
         self.assertTrue({"baseRT_rocm_kernels.hsaco", "libbaseRT.so", "libbaseRT.so.0", "basert", "installed-by"} <= engine, engine)
+
+    def test_the_windows_bundle_makes_a_win_amd64_wheel(self) -> None:
+        tarball = windows_release(self.tmp / "bundles", self.v)
+        out = self.tmp / "wheels"
+        env = dict(os.environ, PATH=f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
+        run = subprocess.run(["sh", str(BUILD_WHEEL), str(tarball), str(out)], capture_output=True, text=True, env=env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        wheel = out / f"basert-{self.v}-py3-none-win_amd64.whl"
+        with zipfile.ZipFile(wheel) as whl:
+            engine = {n.split("/", 2)[2] for n in whl.namelist() if n.startswith("baseRT/_engine/")}
+        self.assertTrue({"baseRT.dll", "basert.exe", "baseRT_rocm_kernels.hsaco", "installed-by"} <= engine, engine)
 
 
 @unittest.skipUnless(INSTALL_SH.is_file(), "install.sh is in the open repo only")
@@ -1207,13 +1354,37 @@ esac
         self.assertEqual(run.returncode, 0, run.stdout)
 
 
+@unittest.skipUnless(INSTALL_PS1.is_file(), "install.ps1 is in the open repo only")
+class WindowsInstallScriptTests(unittest.TestCase):
+    """install.ps1 runs on Windows only (the registry, System32's tar and
+    curl, junctions); here it is parsed, which a syntax error fails."""
+
+    def test_it_parses(self) -> None:
+        if not shutil.which("pwsh"):
+            self.skipTest("PowerShell (pwsh) is not installed")
+        script = (
+            "$errors = $null; "
+            "[void][System.Management.Automation.Language.Parser]::ParseFile($env:INSTALL_PS1, [ref]$null, [ref]$errors); "
+            "$errors | ForEach-Object { \"$($_.Extent.StartLineNumber): $($_.Message)\" }; "
+            "exit $errors.Count"
+        )
+        run = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "INSTALL_PS1": str(INSTALL_PS1)},
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
 @unittest.skipUnless((WORKFLOWS / "publish.yml").is_file() and not IN_ENGINE_REPO, "the open repo's workflows")
 class WorkflowTests(unittest.TestCase):
     """What .github/workflows/publish.yml expects a release to build, against
     what the packaging scripts build; and where the lab's runners may be used."""
 
     V = "1.2.3"
-    # Self-hosted runners: the GB10 and the Strix Halo.
+    # Self-hosted runners: the GB10 and the Strix Halos (Linux and Windows;
+    # the Windows label contains the Linux one).
     LAB_LABELS = ("gb10", "rocm-gfx1151")
     # Events a pull request from a fork can start a workflow with.
     PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
@@ -1249,26 +1420,33 @@ class WorkflowTests(unittest.TestCase):
         for value in re.findall(r'^\s*engines="([^"]*)"$', self.publish, re.M):
             listed |= set(value.replace("$engines", "").split())
         self.assertEqual(listed, built)
-        self.assertEqual(built, {"basert-darwin-arm64", "basert-linux-arm64-cuda", "basert-linux-x64-rocm"})
+        self.assertEqual(
+            built, {"basert-darwin-arm64", "basert-linux-arm64-cuda", "basert-linux-x64-rocm", "basert-win32-x64-rocm"}
+        )
 
     def test_each_wheel_pattern_matches_exactly_one_wheel(self) -> None:
-        wheels = [f"basert-{self.V}-py3-none-{tag}.whl" for tag in BUNDLES.values()]
+        wheels = [f"basert-{self.V}-py3-none-{tag}.whl" for tag in [*BUNDLES.values(), "win_amd64"]]
         # The plan's list of the wheels PyPI must have.
         patterns = []
         for value in re.findall(r'^\s*wheels="([^"]*)"$', self.publish, re.M):
             patterns += value.replace("$wheels", "").replace("$V", self.V).split()
         # The wheels each test job installs.
         patterns += re.findall(r"pip install --quiet out/wheels/(\S+\.whl)", self.publish)
-        self.assertEqual(len(patterns), 6, patterns)
+        # Windows PowerShell expands no pattern for pip: the test resolves it.
+        patterns += re.findall(r"Get-ChildItem out/wheels/(\S+\.whl)", self.publish)
+        self.assertEqual(len(patterns), 8, patterns)
         for pattern in patterns:
             with self.subTest(pattern=pattern):
                 self.assertEqual(len(fnmatch.filter(wheels, pattern)), 1, fnmatch.filter(wheels, pattern))
 
     def test_each_npm_install_takes_one_engine_and_the_main_package(self) -> None:
-        tarballs = [f"basecompute-basert-{name}-{self.V}.tgz" for name in ("darwin-arm64", "linux-arm64-cuda", "linux-x64-rocm")]
+        names = ("darwin-arm64", "linux-arm64-cuda", "linux-x64-rocm", "win32-x64-rocm")
+        tarballs = [f"basecompute-basert-{name}-{self.V}.tgz" for name in names]
         tarballs.append(f"basecompute-basert-{self.V}.tgz")
         installs = re.findall(r"npm install --no-audit --no-fund (.+)$", self.publish, re.M)
-        self.assertEqual(len(installs), 3, installs)
+        # On Windows the tarballs are resolved first (no shell expands them).
+        installs += [" ".join(m) for m in re.findall(r"Get-ChildItem (\S+\.tgz), (\S+\.tgz)\)", self.publish)]
+        self.assertEqual(len(installs), 4, installs)
         engines = set()
         for line in installs:
             with self.subTest(install=line):
@@ -1276,7 +1454,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual([len(m) for m in matched], [1, 1])
                 self.assertEqual(matched[1], [f"basecompute-basert-{self.V}.tgz"])
                 engines.add(matched[0][0])
-        self.assertEqual(len(engines), 3)
+        self.assertEqual(len(engines), 4)
 
 
 if __name__ == "__main__":

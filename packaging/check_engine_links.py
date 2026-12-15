@@ -3,6 +3,10 @@
     python3 packaging/check_engine_links.py <engine-dir>
     python3 packaging/check_engine_links.py --own-name <library>
 
+Windows bundles (baseRT.dll beside basert.exe) have no symlinks or recorded
+names: their check is only that every DLL of ours a file imports, directly or
+delay-loaded, is in the folder (Windows matches DLL names without case).
+
 Wheels and npm tarballs cannot carry symlinks, so stage-engine.sh ships the
 engine library as real files: under the name the bindings load
 (libbaseRT.dylib / libbaseRT.so), and under the name the library records for
@@ -97,18 +101,82 @@ def elf_names(data: bytes) -> tuple[list[str], str | None]:
     return [_cstr(data, base + n) for n in needed], None if soname is None else _cstr(data, base + soname)
 
 
+def is_pe(data: bytes) -> bool:
+    """A Windows program or DLL: the MZ stub, then the PE signature it points at."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return False
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    return data[pe : pe + 4] == b"PE\0\0"
+
+
+def pe_machine(data: bytes) -> int:
+    """The COFF header's Machine field (0x8664: x86-64)."""
+    return struct.unpack_from("<H", data, struct.unpack_from("<I", data, 0x3C)[0] + 4)[0]
+
+
+def pe_names(data: bytes) -> tuple[list[str], None]:
+    """(the DLLs a PE file imports, directly or delay-loaded; None: Windows
+    records no name a program asks for in place of the file's)."""
+    coff = struct.unpack_from("<I", data, 0x3C)[0] + 4
+    nsec, opt_size = struct.unpack_from("<H", data, coff + 2)[0], struct.unpack_from("<H", data, coff + 16)[0]
+    opt = coff + 20
+    plus = struct.unpack_from("<H", data, opt)[0] == 0x20B  # PE32+ (64-bit), else PE32
+    ndirs = struct.unpack_from("<I", data, opt + (108 if plus else 92))[0]
+    dirs = opt + (112 if plus else 96)
+    sections = []
+    for i in range(nsec):
+        sec = opt + opt_size + 40 * i
+        vsize, va, rawsize, raw = struct.unpack_from("<IIII", data, sec + 8)
+        sections.append((va, max(vsize, rawsize), raw))
+
+    def at(rva: int) -> int:
+        for va, size, raw in sections:
+            if va <= rva < va + size:
+                return raw + rva - va
+        raise ValueError(f"RVA {rva:#x} is outside every section")
+
+    def directory(index: int) -> tuple[int, int]:
+        return struct.unpack_from("<II", data, dirs + 8 * index) if index < ndirs else (0, 0)
+
+    names = []
+    # The import directory (1): 20-byte descriptors, the DLL name's RVA at +12;
+    # the delay-load directory (13): 32-byte descriptors, the name at +4.
+    for index, step, name_at in ((1, 20, 12), (13, 32, 4)):
+        rva, size = directory(index)
+        if not rva:
+            continue
+        off = at(rva)
+        while True:
+            desc = data[off : off + step]
+            if len(desc) < step or not any(desc):
+                break
+            names.append(_cstr(data, at(struct.unpack_from("<I", desc, name_at)[0])))
+            off += step
+    return names, None
+
+
 def link_names(f: Path) -> tuple[list[str], str | None] | None:
-    """What a Mach-O or ELF file loads and the name it records for itself; None for any other file."""
+    """What a Mach-O, ELF or PE file loads and the name it records for itself; None for any other file."""
     data = f.read_bytes()
     if len(data) >= 32 and struct.unpack_from("<I", data)[0] == MH_MAGIC_64:
         return macho_names(data)
     if data[:4] == ELF_MAGIC:
         return elf_names(data)
+    if is_pe(data):
+        return pe_names(data)
     return None
 
 
 def ours(dep: str) -> bool:
-    return dep.rsplit("/", 1)[-1].startswith("libbaseRT") or dep.startswith("@")
+    name = dep.rsplit("/", 1)[-1]
+    return name.startswith("libbaseRT") or dep.startswith("@") or (name.lower().startswith("basert") and name.lower().endswith(".dll"))
+
+
+def present(engine: Path, name: str) -> bool:
+    """`name` is in the folder; a DLL's name matched without case, as Windows does."""
+    if (engine / name).is_file():
+        return True
+    return name.lower().endswith(".dll") and any(f.name.lower() == name.lower() and f.is_file() for f in engine.iterdir())
 
 
 def missing_links(engine: Path) -> list[tuple[str, str]]:
@@ -120,7 +188,7 @@ def missing_links(engine: Path) -> list[tuple[str, str]]:
         names = link_names(f)
         for dep in names[0] if names else []:
             name = dep.rsplit("/", 1)[-1]
-            if ours(dep) and not (engine / name).is_file():
+            if ours(dep) and not present(engine, name):
                 missing.append((f.name, name))
     return missing
 
