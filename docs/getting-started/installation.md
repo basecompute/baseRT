@@ -98,11 +98,13 @@ Overrides (set as environment variables before running):
 ### Windows (from 0.6.0)
 
 BaseRT runs on Windows 11 x86-64 with an AMD Strix Halo (Radeon 8060S, 8050S)
-or Strix Point (Radeon 890M, 880M) GPU, through AMD's HIP runtime: AMD's
-display driver (AMD Software: Adrenalin Edition, which installs
-`amdhip64_7.dll`) and AMD's HIP SDK for Windows (7.2 is the tested one, for
-hipBLAS and hipBLASLt). In PowerShell (Windows PowerShell 5.1 or PowerShell
-7), as yourself, not as an administrator:
+or Strix Point (Radeon 890M, 880M) GPU, through AMD's HIP runtime, which
+AMD's display driver installs (AMD Software: Adrenalin Edition,
+[amd.com/en/support](https://www.amd.com/en/support); it puts
+`amdhip64_7.dll` in System32). That driver is all you install yourself: the
+release carries the AMD maths libraries the engine uses (hipBLAS, hipBLASLt,
+rocBLAS), so AMD's HIP SDK is not needed. In PowerShell (Windows PowerShell
+5.1 or PowerShell 7), as yourself, not as an administrator:
 
 ```powershell
 irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex
@@ -113,7 +115,7 @@ SHA-256 against the one the release publishes, unpacks it under
 `%USERPROFILE%\.basert\versions\<v>\` and has its `basert` place it:
 `versions\current` is a directory junction to the version in use (a link any
 user may make), and that folder is what goes on your user `PATH`. It installs
-Superfluid and says what the engine still needs (the driver, the HIP SDK; the
+Superfluid and says what the engine still needs (the display driver; AMD's
 NPU driver is optional). A terminal opened afterwards finds `basert`.
 `basert self update`, `self use` and the automatic updates work as below. A
 program still running from a version (a chat, a server) keeps it: that

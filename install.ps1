@@ -72,8 +72,10 @@ $curl = Join-Path $system32 'curl.exe'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # The engine runs on the GPU through AMD's HIP runtime, which the display
-# driver installs (amdhip64_7.dll), with hipBLAS and hipBLASLt from AMD's HIP
-# SDK. This installer says what is missing; it installs neither.
+# driver installs (amdhip64_7.dll). It also uses AMD's hipBLAS and hipBLASLt:
+# a bundle from 0.6.0 on carries them, an older one takes them from AMD's HIP
+# SDK (checked once the bundle is unpacked). This installer says what is
+# missing; it installs neither.
 $missing = @()
 $gpus = @()
 try { $gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) } catch { }
@@ -83,13 +85,6 @@ if ($gpus.Count -gt 0 -and -not $strix) {
 }
 if (-not (Test-Path (Join-Path $system32 'amdhip64_7.dll'))) {
   $missing += "- AMD's HIP runtime (amdhip64_7.dll), which AMD's display driver installs: AMD Software: Adrenalin Edition, https://www.amd.com/en/support"
-}
-$sdk = @()
-if ($env:HIP_PATH) { $sdk += Join-Path $env:HIP_PATH 'bin\hipblaslt.dll' }
-$sdkRoot = Join-Path ${env:ProgramFiles} 'AMD\ROCm'
-if (Test-Path $sdkRoot) { $sdk += @(Get-ChildItem $sdkRoot -Directory | ForEach-Object { Join-Path $_.FullName 'bin\hipblaslt.dll' }) }
-if (-not ($sdk | Where-Object { Test-Path $_ })) {
-  $missing += "- AMD's HIP SDK for Windows (7.2 is the tested one), for hipBLAS and hipBLASLt: https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html"
 }
 foreach ($m in $missing) { Warn "the engine needs $($m.Substring(2))" }
 
@@ -197,6 +192,19 @@ try {
   Remove-Item -Recurse -Force $work
   $new = Join-Path $stage 'basert.exe'
   if (-not (Test-Path $new)) { Fail "$($chosen.name) holds no basert.exe." }
+  # A bundle without AMD's maths libraries beside the engine takes them from
+  # the HIP SDK.
+  if (-not (Test-Path (Join-Path $stage 'hipblaslt.dll'))) {
+    $sdk = @()
+    if ($env:HIP_PATH) { $sdk += Join-Path $env:HIP_PATH 'bin\hipblaslt.dll' }
+    $sdkRoot = Join-Path ${env:ProgramFiles} 'AMD\ROCm'
+    if (Test-Path $sdkRoot) { $sdk += @(Get-ChildItem $sdkRoot -Directory | ForEach-Object { Join-Path $_.FullName 'bin\hipblaslt.dll' }) }
+    if (-not ($sdk | Where-Object { Test-Path $_ })) {
+      $m = "- AMD's HIP SDK for Windows (7.2 is the tested one), for hipBLAS and hipBLASLt, which $tag does not carry: https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html"
+      $missing += $m
+      Warn "the engine needs $($m.Substring(2))"
+    }
+  }
   # The release must start here before it takes the place of one that does.
   $said = Quiet { & $new --version }
   if ($LASTEXITCODE -ne 0 -or "$said" -ne "basert $($chosen.version)") {
