@@ -15,19 +15,22 @@ step. Wheels are published for:
 - Apple Silicon, macOS 15 or later;
 - Linux arm64 with an NVIDIA GPU and the CUDA 13 runtime (cuBLAS);
 - Linux x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU
-  and the ROCm 10 runtime in `/opt/rocm/core-10.0`.
+  and the ROCm 10 runtime in `/opt/rocm/core-10.0`;
+- Windows 11 x86-64 with an AMD Strix Halo or Strix Point GPU, AMD's display
+  driver (from 0.6.0).
 
 From a source checkout, install the module alone and give it an engine:
 
 ```sh
 cd bindings/python
 pip install -e .
-export BASERT_LIB_PATH=/path/to/libbaseRT.dylib   # or libbaseRT.so on Linux
+export BASERT_LIB_PATH=/path/to/libbaseRT.dylib   # or libbaseRT.so on Linux, baseRT.dll on Windows
 ```
 
 Without `BASERT_LIB_PATH`, the module looks for the engine bundled in the
-wheel, then the checkout's `build/`, then `~/.basert` (the install script) and
-Homebrew. See [Finding the engine](index.md#finding-the-engine).
+wheel, then the checkout's `build/`, then `~/.basert` (the install script;
+`%USERPROFILE%\.basert` on Windows) and Homebrew. See
+[Finding the engine](index.md#finding-the-engine).
 
 ## Generate text
 

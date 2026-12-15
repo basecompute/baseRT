@@ -24,6 +24,10 @@ One of:
   `6.17.0-19.19~24.04.2` or later or the OEM kernel `6.14.0-1018` or later,
   Ubuntu 26.04's own kernel, and Linux 6.18.4 or later elsewhere
   ([AMD's list](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html)).
+- **AMD on Windows (from 0.6.0).** Windows 11 on x86-64 with a Strix Halo
+  (Radeon 8060S or 8050S) or Strix Point (Radeon 890M or 880M) GPU, AMD's
+  display driver (AMD Software: Adrenalin Edition); AMD's HIP SDK is not
+  needed. See [Windows](#windows-from-060).
 
 ### ROCm on AMD
 
@@ -65,6 +69,10 @@ it loads a model and runs on the GPU as before.
 
 On a machine with an NPU the install script checks these three and prints what
 is missing, with the command or file for each. It changes none of them itself.
+
+On Windows (from 0.6.0) the three above do not apply: the NPU needs AMD's NPU
+driver and nothing else, the "NPU Compute Accelerator Device" in Device
+Manager, which brings XRT with it.
 
 ## One-shot install (recommended)
 
@@ -129,8 +137,8 @@ place of GitHub's (a mirror's; `basert self update` reads it too).
 
 ## Package managers
 
-Each release is also published to these registries, for the same three
-platforms:
+Each release is also published to these registries. PyPI and npm carry every
+platform, Windows included (from 0.6.0); Homebrew is for macOS and Linux:
 
 | Manager | Command | Installs |
 | --- | --- | --- |
@@ -249,7 +257,7 @@ These mean what `superfluid self auto-update off`, `SUPERFLUID_NO_UPDATE=1`
 and Superfluid's `--no-update` mean. `basert self auto-update off` writes
 `"autoUpdate": false` to `settings.json` in basert's config directory
 (`~/Library/Application Support/baseRT` on macOS, `~/.config/baseRT` on
-Linux; `BASERT_CONFIG_DIR` instead).
+Linux, `%APPDATA%\baseRT` on Windows; `BASERT_CONFIG_DIR` instead).
 
 Nothing updates without a terminal on stderr (an app such as Superfluid
 Desktop, a service), with `CI` set, as root (`sudo basert …`), or for a
@@ -341,7 +349,8 @@ basert keeps the Superfluid it installed up to date with its own updates (see
 Superfluid lives in `superfluid/` beside `basert` for an install-script,
 hand-extracted or source-built copy. A copy a package manager installed keeps
 it in BaseRT's data directory instead (`~/Library/Application Support/baseRT/superfluid`
-on macOS, `~/.local/share/baseRT/superfluid` on Linux), so upgrades and
+on macOS, `~/.local/share/baseRT/superfluid` on Linux,
+`%LOCALAPPDATA%\baseRT\superfluid` on Windows), so upgrades and
 uninstalls leave it alone. A Superfluid you installed yourself is never
 touched.
 
@@ -358,8 +367,10 @@ one bundle per platform:
 | `basert-engine-macos-arm64-<version>.tar.gz` | macOS arm64 (Metal) |
 | `basert-engine-linux-arm64-cuda-<version>.tar.gz` | Linux arm64 (NVIDIA CUDA) |
 | `basert-engine-linux-x64-rocm-<version>.tar.gz` | Linux x86-64 (AMD ROCm) |
+| `basert-engine-windows-x64-rocm-<version>.tar.gz` | Windows x86-64 (AMD, from 0.6.0) |
 
-A bundle holds the engine library (`libbaseRT.dylib` or `libbaseRT.so`), the
+A bundle holds the engine library (`libbaseRT.dylib`, `libbaseRT.so` or, on
+Windows, `baseRT.dll`), the
 `basert` CLI, the `basert-*` runtime tools, the kernel files, the public
 headers (`include/baseRT/`), and its `LICENSE`. A `.sha256` file sits beside
 each bundle.
@@ -371,7 +382,8 @@ gh release download --repo basecompute/baseRT --pattern 'basert-engine-macos-arm
 mkdir -p build && tar -xzf basert-engine-macos-arm64-*.tar.gz -C build
 ```
 
-Use the Linux bundle's name on Linux. See
+Use the Linux or the Windows bundle's name on those systems (Windows 11's own
+`tar` unpacks it). See
 [Engine releases](../reference/engine-releases.md) for what's in a bundle.
 
 ### 2. Build the `basert` CLI (optional)
@@ -402,6 +414,8 @@ export PATH="$PWD/build:$PATH"
 export PATH="$PWD/base-convert/target/release:$PWD/build:$PATH"
 ```
 
+In PowerShell on Windows: `$env:PATH = "$PWD\build;$env:PATH"`.
+
 Verify:
 
 ```sh
@@ -414,7 +428,7 @@ basert superfluid status
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `BASERT_MODELS_DIR` | Where pulled and converted models are cached | `~/Library/Caches/baseRT/models` (macOS), `~/.cache/baseRT/models` (Linux) |
+| `BASERT_MODELS_DIR` | Where pulled and converted models are cached | `~/Library/Caches/baseRT/models` (macOS), `~/.cache/baseRT/models` (Linux), `%LOCALAPPDATA%\baseRT\models` (Windows) |
 | `BASERT_STATE_DIR` | Where `basert serve` keeps its state (request log, uploaded files), and basert its update check and `auto-update.log` | `serve/` beside the model cache |
 | `BASERT_LIB` | Directory holding the engine library `basert serve` uses | beside `basert`, or its `../lib` |
 | `BASERT_LIB_PATH` | Full path to the engine library, for the Python and Node bindings | the bundled or installed engine |
@@ -428,7 +442,8 @@ basert superfluid status
 | `BASERT_NO_UPDATE` | Set to `1` to turn off the daily look for a newer release, automatic updates and the line saying one is out, as `SUPERFLUID_NO_UPDATE` does for Superfluid (see [Updating](#turning-automatic-updates-off)) | unset |
 | `BASERT_NO_UPDATE_CHECK` | The same as `BASERT_NO_UPDATE` | unset |
 | `BASERT_UPDATE_WAIT_DAYS` | A whole number of days from 0 to 365: how long after a release is published automatic updates, and the line saying it is out, wait for it, over `updateWaitDays` in `settings.json`; any other value is ignored (see [The wait](#the-wait)) | the setting (`0`: as soon as it is out) |
-| `BASERT_CONFIG_DIR` | Where basert keeps `settings.json` (the `autoUpdate` and `updateWaitDays` settings) | `~/Library/Application Support/baseRT` (macOS), `~/.config/baseRT` (Linux) |
+| `BASERT_CONFIG_DIR` | Where basert keeps `settings.json` (the `autoUpdate` and `updateWaitDays` settings) | `~/Library/Application Support/baseRT` (macOS), `~/.config/baseRT` (Linux), `%APPDATA%\baseRT` (Windows) |
+| `BASERT_HIP_SDK` | On Windows, an AMD HIP SDK directory whose `bin` the engine loads hipBLAS, hipBLASLt and rocBLAS from, instead of the copies the release carries | the release's copies beside `baseRT.dll`; for a source build, `HIP_PATH`, else the SDK's default directory under `C:\Program Files\AMD\ROCm` |
 | `BASERT_SUPERFLUID_AUTO_INSTALL` | `0` forbids `basert serve` to download Superfluid; `1` downloads without asking | ask in a terminal |
 | `BASERT_SUPERFLUID_DIR` | A directory of its own to run and install Superfluid in | see [above](#superfluid-the-server) |
 

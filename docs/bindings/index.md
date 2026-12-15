@@ -23,7 +23,8 @@ bindings look in this order:
 1. The engine inside the package (`pip install basert`, `npm install
    @basecompute/basert`) — Python and Node.
 2. A source checkout's `build/` directory.
-3. An install-script engine: `$BASERT_INSTALL_DIR`, default `~/.basert`.
+3. An install-script engine: `$BASERT_INSTALL_DIR`, default `~/.basert`
+   (`%USERPROFILE%\.basert` on Windows).
 4. Homebrew: `/opt/homebrew/opt/basert/libexec` on macOS,
    `/home/linuxbrew/.linuxbrew/opt/basert/libexec` on Linux.
 
