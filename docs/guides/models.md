@@ -174,8 +174,9 @@ cached or built-in copy, or `BASERT_CATALOG_URL` to read another catalog.
 ## Cache layout
 
 Models live under `$BASERT_MODELS_DIR`. The default is the platform cache
-directory: `~/Library/Caches/baseRT/models` on macOS and
-`~/.cache/baseRT/models` on Linux.
+directory: `~/Library/Caches/baseRT/models` on macOS,
+`~/.cache/baseRT/models` on Linux and `%LOCALAPPDATA%\baseRT\models` on
+Windows.
 
 ```
 <models dir>/

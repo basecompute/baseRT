@@ -26,9 +26,10 @@ baseRT = "0.5"
 ```
 
 The build looks for the engine library (`libbaseRT.dylib` on macOS,
-`libbaseRT.so` on Linux) in `BASERT_LIB_DIR` when it is set, and otherwise in
-the first of: a source checkout's `build/`, `$BASERT_INSTALL_DIR` (default
-`~/.basert`), and Homebrew's `opt/basert/libexec`. To use an
+`libbaseRT.so` on Linux, `baseRT.dll` on Windows) in `BASERT_LIB_DIR` when it
+is set, and otherwise in the first of: a source checkout's `build/`,
+`$BASERT_INSTALL_DIR` (default `~/.basert`, `%USERPROFILE%\.basert` on
+Windows), and Homebrew's `opt/basert/libexec`. To use an
 [engine release](../reference/engine-releases.md) unpacked elsewhere:
 
 ```sh

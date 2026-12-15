@@ -16,10 +16,11 @@ Pull a model from HuggingFace, chat with it, or serve it over OpenAI-, Anthropic
 ---
 
 BaseRT runs large language models locally on Apple Silicon (Metal), NVIDIA
-GB10 / DGX Spark (CUDA) and AMD Strix Halo / Strix Point (ROCm), accelerated by
-hand-written GPU kernels. This repository is the open ecosystem around the
-engine: the `basert` CLI (model hub + converter), the `.base` model format, the
-public C API, and language bindings for Python, Node, Rust, and Swift.
+GB10 / DGX Spark (CUDA) and AMD Strix Halo / Strix Point (ROCm, on Linux and
+Windows), accelerated by hand-written GPU kernels. This repository is the open
+ecosystem around the engine: the `basert` CLI (model hub + converter), the
+`.base` model format, the public C API, and language bindings for Python,
+Node, Rust, and Swift.
 
 - **One CLI for everything** — `basert pull`, `chat`, `serve`, `convert`.
 - **A local API server** — `basert serve` runs
@@ -47,6 +48,9 @@ One of:
   the OEM kernel `6.14.0-1018` or later, Ubuntu 26.04's own kernel, and
   elsewhere Linux 6.18.4 or later
   ([AMD's list](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html)).
+- AMD Strix Halo or Strix Point on Windows 11 / x86-64 (from 0.6.0), with
+  AMD's display driver (AMD Software: Adrenalin Edition) and AMD's HIP SDK
+  for Windows ([details](docs/getting-started/installation.md#windows-from-060)).
 
 On AMD, add AMD's ROCm 10 repository, then install the runtime with the BLAS
 kernels for your chip: `amdrocm-blas10.0-gfx1151` on Strix Halo,
@@ -67,6 +71,7 @@ faster, when the machine has the NPU's driver (`/dev/accel/accel0`), AMD's XRT
 (`sudo apt install libxrt2 libxrt-npu2` on Ubuntu 26.04) and an unlimited
 locked-memory limit. Without them it runs on the GPU alone; the installer says
 which are missing ([details](docs/getting-started/installation.md#the-npu-on-amd)).
+On Windows it needs AMD's NPU driver and nothing else.
 
 ## Quickstart
 
@@ -97,6 +102,9 @@ pip install basert              # also pipx / uv tool
 npm install -g @basecompute/basert
 ```
 
+On Windows (from 0.6.0) `pip` and `npm` install the Windows engine; Homebrew
+is for macOS and Linux.
+
 See [Installation](docs/getting-started/installation.md) for the details and
 for building from source.
 
@@ -107,8 +115,9 @@ basert pull Qwen/Qwen3-4B    # download from HuggingFace + convert to .base
 basert list                  # show installed models
 ```
 
-Models are cached under `~/Library/Caches/baseRT/models` on macOS and
-`~/.cache/baseRT/models` on Linux (override with `$BASERT_MODELS_DIR`). To pick a specific quant build, append `:default-q8` to
+Models are cached under `~/Library/Caches/baseRT/models` on macOS,
+`~/.cache/baseRT/models` on Linux and `%LOCALAPPDATA%\baseRT\models` on
+Windows (override with `$BASERT_MODELS_DIR`). To pick a specific quant build, append `:default-q8` to
 the id (or pass `--variant default-q8`).
 
 ### 3. Chat

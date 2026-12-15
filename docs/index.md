@@ -3,9 +3,10 @@
 **A fast LLM inference runtime for Apple Silicon, NVIDIA GB10 and AMD Strix.**
 
 BaseRT runs large language models locally on Apple Silicon (Metal), NVIDIA
-GB10 / DGX Spark (CUDA) and AMD Strix Halo / Strix Point (ROCm). Pull a model
-from the BaseRT catalog or Hugging Face, chat with it, or serve it over
-OpenAI-, Anthropic- and Ollama-compatible APIs — all through one CLI, `basert`.
+GB10 / DGX Spark (CUDA) and AMD Strix Halo / Strix Point (ROCm, on Linux and
+Windows). Pull a model from the BaseRT catalog or Hugging Face, chat with it,
+or serve it over OpenAI-, Anthropic- and Ollama-compatible APIs — all through
+one CLI, `basert`.
 
 ## Why BaseRT
 
@@ -73,6 +74,8 @@ One of:
 - NVIDIA GB10 (DGX Spark), Linux arm64 with the CUDA 13 runtime.
 - AMD Strix Halo (Ryzen AI Max) or Strix Point / Gorgon Point (Ryzen AI 300
   or 400 with a Radeon 890M or 880M), Linux x86-64 with the ROCm 10 runtime.
+- AMD Strix Halo or Strix Point on Windows 11 x86-64 (from 0.6.0), with AMD's
+  display driver and AMD's HIP SDK for Windows.
 
 See [Installation](getting-started/installation.md#requirements) for the OS,
 kernel and driver details. To build the `basert` CLI yourself you need Rust
