@@ -183,7 +183,7 @@ release is out; see [Updating](../getting-started/installation.md#updating).
 | `-y, --yes` | For a copy Homebrew, npm, pipx, uv or cargo installed: run that manager's update without asking (needed without a terminal). |
 
 `basert self install` takes `--root <dir>`, the install directory (default
-`$BASERT_INSTALL_DIR`, else `~/.basert`).
+`$BASERT_INSTALL_DIR`, else `~/.basert`; `%USERPROFILE%\.basert` on Windows).
 
 ## `basert superfluid`
 

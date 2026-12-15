@@ -18,8 +18,9 @@ A raw Hugging Face repo works too. Its weights are downloaded and converted to
 basert pull Qwen/Qwen3-4B
 ```
 
-Models are stored in `~/Library/Caches/baseRT/models` on macOS and
-`~/.cache/baseRT/models` on Linux (override with `$BASERT_MODELS_DIR`). List
+Models are stored in `~/Library/Caches/baseRT/models` on macOS,
+`~/.cache/baseRT/models` on Linux and `%LOCALAPPDATA%\baseRT\models` on
+Windows (override with `$BASERT_MODELS_DIR`). List
 what you have:
 
 ```sh

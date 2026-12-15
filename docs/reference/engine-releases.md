@@ -21,6 +21,7 @@ bundle per platform, each with a `.sha256` file beside it:
 | `basert-engine-macos-arm64-<version>.tar.gz` | Apple Silicon, macOS 15 or later (Metal) |
 | `basert-engine-linux-arm64-cuda-<version>.tar.gz` | Linux arm64 with an NVIDIA GPU (GB10 / DGX Spark) and the CUDA 13 runtime (cuBLAS) |
 | `basert-engine-linux-x64-rocm-<version>.tar.gz` | Linux x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU and the ROCm 10 runtime in `/opt/rocm/core-10.0` (from 0.5.0) |
+| `basert-engine-windows-x64-rocm-<version>.tar.gz` | Windows 11 x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU and AMD's display driver (from 0.6.0) |
 | `basert-engine-abi-<N>.txt` | The engine's C ABI number, in the name and in the file (from 0.4.0) |
 
 A bundle extracts flat — every file side by side, no top-level folder:
@@ -29,16 +30,18 @@ A bundle extracts flat — every file side by side, no top-level folder:
   `libbaseRT.0.dylib` → `libbaseRT.<version>.dylib` on macOS, and
   `libbaseRT.so` → `libbaseRT.so.0` → `libbaseRT.so.<version>` on Linux. On
   macOS the Metal kernels are embedded in the library, so a program linking it
-  needs no other file.
+  needs no other file. On Windows it is `baseRT.dll`, with its import library
+  `baseRT.lib` for a program that links it.
 - **Kernel files** the runtime tools load from beside themselves:
   `baseRT.metallib` and `baseRT_tensor.metallib` on macOS,
-  `baseRT_cuda_kernels.fatbin` on CUDA, `baseRT_rocm_kernels.hsaco` on ROCm.
+  `baseRT_cuda_kernels.fatbin` on CUDA, `baseRT_rocm_kernels.hsaco` on ROCm
+  (Linux and Windows).
 - **`basert`**, the CLI: model hub, converter, and launcher for the tools
   below.
 - **Runtime tools** that `basert` forwards to: `basert-chat`,
   `basert-complete`, `basert-bench` and `basert-benchmark-harness` on every
   platform, `basert-inspect` on macOS and ROCm, and `basert-transcribe` on
-  macOS.
+  macOS. On Windows each is an `.exe`.
 - **`include/baseRT/`** — `baseRT.h` and `types.h`, the C API headers matching
   this library.
 - **`LICENSE`** (the engine license) and **`NOTICE`**.
@@ -61,6 +64,9 @@ Once installed, basert updates itself (from 0.5.5, see
 [Updating](../getting-started/installation.md#updating)), `basert self update`
 moves to the newest release now, and `basert self use <version>` goes back to
 a kept one.
+
+On Windows, `install.ps1` does the same under `%USERPROFILE%\.basert`: see
+[Windows](../getting-started/installation.md#windows-from-060).
 
 To unpack a bundle by hand, for example into a checkout's `build/` directory,
 where the bindings look by default:

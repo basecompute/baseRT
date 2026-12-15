@@ -20,6 +20,7 @@ matches the machine, so don't install with `--omit=optional`:
 | `@basecompute/basert-darwin-arm64` | Apple Silicon, macOS 15 or later |
 | `@basecompute/basert-linux-arm64-cuda` | Linux arm64 with an NVIDIA GPU and the CUDA 13 runtime |
 | `@basecompute/basert-linux-x64-rocm` | Linux x86-64 with an AMD Strix Halo or Strix Point GPU and the ROCm 10 runtime |
+| `@basecompute/basert-win32-x64-rocm` | Windows 11 x86-64 with an AMD Strix Halo or Strix Point GPU and AMD's display driver (from 0.6.0) |
 
 From a source checkout:
 
@@ -27,11 +28,12 @@ From a source checkout:
 cd bindings/node
 npm install
 npm run build
-export BASERT_LIB_PATH=/path/to/libbaseRT.dylib   # or libbaseRT.so on Linux
+export BASERT_LIB_PATH=/path/to/libbaseRT.dylib   # or libbaseRT.so on Linux, baseRT.dll on Windows
 ```
 
 Without `BASERT_LIB_PATH`, the bindings look for the npm engine package, then
-the checkout's `build/`, then `~/.basert` (the install script) and Homebrew.
+the checkout's `build/`, then `~/.basert` (the install script;
+`%USERPROFILE%\.basert` on Windows) and Homebrew.
 See [Finding the engine](index.md#finding-the-engine).
 
 ## Generate text

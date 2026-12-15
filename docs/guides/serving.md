@@ -9,6 +9,9 @@ one port.
 basert serve basecompute/Qwen3-4B --api-key "$(uuidgen)"
 ```
 
+In PowerShell on Windows, where there is no `uuidgen`, write
+`--api-key "$(New-Guid)"`.
+
 The server listens on `http://127.0.0.1:8453`. A hub id is pulled (or
 converted) on first use; a `.base` path is served as it is.
 
@@ -29,7 +32,8 @@ Superfluid release, which loads the engine library installed beside basert:
 1. It looks for Superfluid in `$BASERT_SUPERFLUID_DIR`, then in `superfluid/`
    beside `basert` (where the install script puts it), then in basert's data
    directory (`~/Library/Application Support/baseRT/superfluid` on macOS,
-   `~/.local/share/baseRT/superfluid` on Linux). A basert from Homebrew, npm,
+   `~/.local/share/baseRT/superfluid` on Linux,
+   `%LOCALAPPDATA%\baseRT\superfluid` on Windows). A basert from Homebrew, npm,
    pip or cargo looks in its data directory first and installs only there. It
    runs the first install that can serve this engine, whatever its release.
 2. When none is installed, or none can serve this engine, it installs the
