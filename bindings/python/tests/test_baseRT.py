@@ -457,6 +457,40 @@ class TestMakeSampling:
 # -------------------------------------------------------------------------
 
 
+class TestWindowsDriverHint:
+    """What a load on Windows says when AMD's display driver is missing."""
+
+    def test_says_to_install_amds_driver_when_system32_has_no_hip_runtime(self, tmp_path, monkeypatch):
+        (tmp_path / "System32").mkdir()
+        monkeypatch.setattr(baseRT.sys, "platform", "win32")
+        monkeypatch.setenv("SystemRoot", str(tmp_path))
+        hint = baseRT._windows_driver_hint()
+        assert hint is not None
+        assert "amdhip64_7.dll" in hint and "https://www.amd.com/en/support" in hint
+        assert str(tmp_path / "System32") in hint
+        (tmp_path / "System32" / "amdhip64_7.dll").write_bytes(b"MZ")
+        assert baseRT._windows_driver_hint() is None
+
+    def test_nothing_to_say_elsewhere(self, monkeypatch):
+        monkeypatch.setattr(baseRT.sys, "platform", "linux")
+        assert baseRT._windows_driver_hint() is None
+
+    def test_a_refused_load_carries_the_hint(self, tmp_path, monkeypatch):
+        (tmp_path / "System32").mkdir()
+        monkeypatch.setattr(baseRT.sys, "platform", "win32")
+        monkeypatch.setenv("SystemRoot", str(tmp_path))
+        monkeypatch.setattr(baseRT, "_find_library", lambda: str(tmp_path / "baseRT.dll"))
+
+        def refuse(path):
+            raise OSError(f"Could not find module '{path}' (or one of its dependencies).")
+
+        monkeypatch.setattr(baseRT.ctypes, "CDLL", refuse)
+        with pytest.raises(OSError) as e:
+            baseRT._load_lib()
+        assert "or one of its dependencies" in str(e.value)
+        assert "AMD's display driver" in str(e.value)
+
+
 class TestFindLibrary:
     """Test the _find_library helper."""
 

@@ -191,6 +191,7 @@ pub fn target() -> Result<&'static str> {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         (os, arch) => bail!(
             "superfluid, which basert serve runs, publishes no release for {os}/{arch}; build it \
              from https://github.com/{REPO} and set {DIR_ENV} to a directory holding bin/superfluid"
@@ -330,7 +331,9 @@ impl Install {
     }
 
     pub fn binary(&self) -> PathBuf {
-        self.root.join("bin").join("superfluid")
+        self.root
+            .join("bin")
+            .join(base_hub::os::exe_name("superfluid"))
     }
 
     pub fn is_installed(&self) -> bool {
@@ -473,12 +476,12 @@ impl Install {
         let Some(file) = self.lock("install") else {
             return Ok(None);
         };
-        if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
+        if !base_hub::os::lock_exclusive(&file, false)? {
             say(&format!(
                 "waiting for another basert installing superfluid into {}",
                 self.root.display()
             ));
-            flock(&file, libc::LOCK_EX)?;
+            base_hub::os::lock_exclusive(&file, true)?;
         }
         Ok(Some(Held(file)))
     }
@@ -489,7 +492,7 @@ impl Install {
         let Some(file) = self.lock("install") else {
             return Ok(None);
         };
-        if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
+        if !base_hub::os::lock_exclusive(&file, false)? {
             bail!(
                 "another basert is installing superfluid into {}",
                 self.root.display()
@@ -502,7 +505,7 @@ impl Install {
     /// install swaps it in between. Waits only while one swaps.
     pub fn hold(&self) -> Option<Held> {
         let file = self.lock("use")?;
-        flock(&file, libc::LOCK_SH).ok()?.then_some(Held(file))
+        base_hub::os::lock_shared(&file).ok()?.then_some(Held(file))
     }
 
     /// Whether a start holds this install (see [`Install::hold`]): a server
@@ -512,7 +515,7 @@ impl Install {
             return false;
         };
         // Taken and let go at once: a start waits only for that.
-        !flock(&file, libc::LOCK_EX | libc::LOCK_NB).unwrap_or(true)
+        !base_hub::os::lock_exclusive(&file, false).unwrap_or(true)
     }
 
     /// Whether basert installed this one (its `installed-by` file says so),
@@ -568,7 +571,7 @@ impl Install {
     pub fn unused(&self) -> Result<Option<Held>> {
         let file = self.lock("use");
         let free = match &file {
-            Some(file) => flock(file, libc::LOCK_EX | libc::LOCK_NB)?,
+            Some(file) => base_hub::os::lock_exclusive(file, false)?,
             None => true,
         };
         let pids = crate::selfupdate::running_from(&self.root);
@@ -650,7 +653,7 @@ impl Install {
         fs::create_dir(&unpacked)?;
         untar(&tarball, &unpacked)?;
         let fresh = unpacked.join(&name);
-        if !is_executable(&fresh.join("bin").join("superfluid")) {
+        if !is_executable(&fresh.join("bin").join(base_hub::os::exe_name("superfluid"))) {
             bail!("{name}.tar.gz holds no {name}/bin/superfluid");
         }
         fs::write(fresh.join(STAMP), format!("{tag}\n"))?;
@@ -733,24 +736,9 @@ pub struct Staged {
 /// install until its server stops ([`Install::hold`],
 /// [`Serving::hold_through_exec`]), and an install holds it exclusive while
 /// it swaps ([`Install::unused`]).
+// On Windows the file is only held open (its lock lasts as long), never read.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Held(fs::File);
-
-/// `flock(op)` on `file`: false when `LOCK_NB` is asked and another holds it.
-pub(crate) fn flock(file: &fs::File, op: libc::c_int) -> std::io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    loop {
-        // SAFETY: flock on a descriptor this process holds open.
-        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
-            return Ok(true);
-        }
-        let e = std::io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EWOULDBLOCK) => return Ok(false),
-            _ => return Err(e),
-        }
-    }
-}
 
 /// The superfluid a start runs, and its hold on it.
 pub struct Serving {
@@ -764,17 +752,27 @@ impl Serving {
     /// The hold kept open across the `exec` that makes this process the
     /// server, and by each process the server starts: no install swaps
     /// superfluid under it while it runs.
+    ///
+    /// On Windows there is no `exec`: this process stays and waits for the
+    /// server ([`base_hub::os::replace_process`]), so it keeps the hold itself.
     pub fn hold_through_exec(self) {
-        use std::os::fd::IntoRawFd;
-        if let Some(Held(file)) = self.held {
-            let fd = file.into_raw_fd();
-            // SAFETY: fcntl on a descriptor this process holds open.
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        #[cfg(unix)]
+        {
+            use std::os::fd::IntoRawFd;
+            if let Some(Held(file)) = self.held {
+                let fd = file.into_raw_fd();
+                // SAFETY: fcntl on a descriptor this process holds open.
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
                 }
             }
+        }
+        #[cfg(not(unix))]
+        if let Some(held) = self.held {
+            std::mem::forget(held);
         }
     }
 }
@@ -869,7 +867,7 @@ pub(crate) fn check_sha256(tarball: &Path, checksum: &Path) -> Result<()> {
 }
 
 pub(crate) fn untar(tarball: &Path, into: &Path) -> Result<()> {
-    let status = Command::new("tar")
+    let status = Command::new(tar_program())
         .arg("-xzf")
         .arg(tarball)
         .arg("-C")
@@ -880,6 +878,19 @@ pub(crate) fn untar(tarball: &Path, into: &Path) -> Result<()> {
         bail!("tar -xzf {} failed ({status})", tarball.display());
     }
     Ok(())
+}
+
+/// `tar`. On Windows its own (bsdtar in System32), not a GNU tar a Git or
+/// MSYS directory on PATH may put first, which reads `C:\..` as a host.
+fn tar_program() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let tar = PathBuf::from(root).join("System32").join("tar.exe");
+        if tar.is_file() {
+            return tar;
+        }
+    }
+    PathBuf::from("tar")
 }
 
 /// What a superfluid says of its basert runtime against an engine.
@@ -1568,11 +1579,11 @@ pub(crate) fn sha256_of(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    base_hub::os::is_executable(path)
 }
 
-#[cfg(test)]
+// Fakes are shell scripts and links are symbolic: Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

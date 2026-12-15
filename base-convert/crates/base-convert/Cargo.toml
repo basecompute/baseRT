@@ -33,7 +33,10 @@ tempfile.workspace = true
 dirs.workspace = true
 # `basert superfluid install` fetches superfluid's release tarball from GitHub.
 ureq = "3"
-# `basert self`: whether a process is alive, and (macOS) what each runs.
+
+# `basert self` (macOS): what each process runs; the superfluid hold kept
+# across exec. Windows' equivalents are in base_hub::os.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

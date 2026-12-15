@@ -11,6 +11,8 @@
 # run it in the background; for pip the command is only named), and the
 # notice of a newer release names it too.
 #
+# A Windows bundle (baseRT.dll, basert.exe) is unpacked as it is.
+#
 # Keeping the release layout matters: the `basert` launcher finds the
 # `basert-*` runtime tools next to itself, and those find their kernel files
 # (baseRT*.metallib / baseRT_cuda_kernels.fatbin / baseRT_rocm_kernels.hsaco)
@@ -26,6 +28,19 @@ mkdir -p "$dest"
 tar -xzf "$bundle" -C "$dest"
 rm -rf "$dest/include"
 
+# A Windows bundle has one engine library, baseRT.dll, and no links to
+# collapse: check that every DLL of ours a file imports is here, and that the
+# launcher is.
+if [ -e "$dest/baseRT.dll" ]; then
+  python3 "$(dirname "$0")/check_engine_links.py" "$dest"
+  [ -f "$dest/basert.exe" ] || { echo "bundle has no basert.exe launcher" >&2; exit 1; }
+  if [ -n "$installed_by" ]; then
+    case "$installed_by" in *": "*) ;; *) echo "installed-by must read '<manager>: <command>', not '$installed_by'" >&2; exit 2 ;; esac
+    printf '%s\n' "$installed_by" > "$dest/installed-by"
+  fi
+  exit 0
+fi
+
 # Wheels (zip) and npm tarballs cannot carry symlinks, so the versioned library
 # chain (libbaseRT.dylib -> libbaseRT.0.dylib -> libbaseRT.0.4.1.dylib, and the
 # .so equivalent) collapses to the file it leads to, under the name the
@@ -37,7 +52,7 @@ if [ -e "$dest/libbaseRT.dylib" ]; then
 elif [ -e "$dest/libbaseRT.so" ]; then
   name=libbaseRT.so
 else
-  echo "$bundle has no libbaseRT.dylib or libbaseRT.so" >&2; exit 1
+  echo "$bundle has no libbaseRT.dylib, libbaseRT.so or baseRT.dll" >&2; exit 1
 fi
 real=$name
 hops=0

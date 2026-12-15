@@ -39,7 +39,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// A `.base` bundle as a repo hosts it: one file, or an ordered part set.
@@ -453,18 +452,13 @@ impl Lock {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
-        // Safety: a valid fd for the lifetime of the call; flock has no
-        // memory-safety preconditions beyond that.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                bail!(
-                    "another basert pull is already assembling {}; wait for it or stop it first",
-                    dst.display()
-                );
-            }
-            return Err(err).with_context(|| format!("locking {}", path.display()));
+        let held = crate::os::lock_exclusive(&file, false)
+            .with_context(|| format!("locking {}", path.display()))?;
+        if !held {
+            bail!(
+                "another basert pull is already assembling {}; wait for it or stop it first",
+                dst.display()
+            );
         }
         Ok(Self { file, path })
     }
@@ -1781,10 +1775,13 @@ mod tests {
 
     /// Owned staging tree in hf-hub's shape, so the space-bounding deletes
     /// can be observed.
+    // Only the Unix-only staging tests build one.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct StagedFetcher {
         staging: PathBuf,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl StagedFetcher {
         fn repo_dir(&self, repo: &str) -> PathBuf {
             self.staging
@@ -1799,7 +1796,7 @@ mod tests {
             std::fs::create_dir_all(&snap).unwrap();
             let blob = blobs.join(format!("etag-{filename}"));
             std::fs::write(&blob, bytes).unwrap();
-            std::os::unix::fs::symlink(&blob, snap.join(filename)).unwrap();
+            crate::os::link_file(&blob, &snap.join(filename)).unwrap();
         }
     }
 
@@ -1829,6 +1826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // staged pointers are symbolic links here; on Windows a hard link is moved and the blob stays until cleanup
     fn install_from_staging_frees_each_part_as_it_lands() {
         let tmp = tempfile::tempdir().unwrap();
         let fetcher = StagedFetcher {

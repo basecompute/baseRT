@@ -15,20 +15,25 @@ const ENGINE_PACKAGES = {
   "darwin-arm64": "@basecompute/basert-darwin-arm64",
   "linux-arm64": "@basecompute/basert-linux-arm64-cuda",
   "linux-x64": "@basecompute/basert-linux-x64-rocm",
+  "win32-x64": "@basecompute/basert-win32-x64-rocm",
 };
 
 const platform = `${process.platform}-${process.arch}`;
 const pkg = ENGINE_PACKAGES[platform];
 if (!pkg) {
   console.error(
-    `basert: no prebuilt engine for ${platform}. BaseRT ships macOS/arm64 (Apple Silicon), Linux/arm64 (NVIDIA CUDA) and Linux/x64 (AMD ROCm).`
+    `basert: no prebuilt engine for ${platform}. BaseRT ships macOS/arm64 (Apple Silicon), Linux/arm64 (NVIDIA CUDA), Linux/x64 and Windows/x64 (AMD ROCm).`
   );
   process.exit(1);
 }
 
 let exe;
 try {
-  exe = path.join(path.dirname(require.resolve(`${pkg}/package.json`)), "engine", "basert");
+  exe = path.join(
+    path.dirname(require.resolve(`${pkg}/package.json`)),
+    "engine",
+    process.platform === "win32" ? "basert.exe" : "basert"
+  );
 } catch {
   // A release lists only the engine packages it publishes (see
   // build-packages.mjs --engines); this machine's may not be one of them.
@@ -36,7 +41,9 @@ try {
   console.error(
     published
       ? `basert: the engine package ${pkg} is not installed. Reinstall without --no-optional / --omit=optional.`
-      : `basert: this release has no npm engine package for ${platform}. Install the engine with install.sh or Homebrew; the Node.js bindings find it there.`
+      : `basert: this release has no npm engine package for ${platform}. Install the engine with ${
+          process.platform === "win32" ? "install.ps1" : "install.sh or Homebrew"
+        }; the Node.js bindings find it there.`
   );
   process.exit(1);
 }
@@ -58,8 +65,9 @@ function isProgram(file) {
     if (fd !== undefined) fs.closeSync(fd);
   }
 }
+// Windows has no executable bit: a program runs by its name.
 try {
-  fs.accessSync(exe, fs.constants.X_OK);
+  fs.accessSync(exe, process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
 } catch {
   const dir = path.dirname(exe);
   for (const f of fs.readdirSync(dir)) {

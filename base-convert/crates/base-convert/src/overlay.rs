@@ -1369,7 +1369,6 @@ fn clone_and_patch(
     replaced: &[String],
 ) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::FileExt;
     if output.exists() {
         std::fs::remove_file(output).with_context(|| format!("removing {}", output.display()))?;
     }
@@ -1407,7 +1406,7 @@ fn clone_and_patch(
             "{name}: {} overlay bytes for {len} in the base",
             bytes.len()
         );
-        f.write_all_at(bytes, at)
+        base_hub::os::write_all_at(&f, bytes, at)
             .with_context(|| format!("{name}: writing {len} bytes at {at}"))?;
     }
     f.sync_all()?;

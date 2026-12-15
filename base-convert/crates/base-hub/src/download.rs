@@ -38,7 +38,6 @@ use anyhow::{bail, Context, Result};
 use hf_hub::{HFClientSync, RepoTypeModel};
 use indicatif::ProgressBar;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -131,18 +130,18 @@ impl ChunkMap {
         let len = file.metadata()?.len() as usize;
         let done = if len == chunks {
             let mut buf = vec![0u8; chunks];
-            file.read_exact_at(&mut buf, 0)?;
+            crate::os::read_exact_at(&file, &mut buf, 0)?;
             buf.into_iter().map(|b| b == 1).collect()
         } else {
             file.set_len(chunks as u64)?;
-            file.write_all_at(&vec![0u8; chunks], 0)?;
+            crate::os::write_all_at(&file, &vec![0u8; chunks], 0)?;
             vec![false; chunks]
         };
         Ok(Self { file, path, done })
     }
 
     fn mark(&self, index: usize) -> Result<()> {
-        self.file.write_all_at(&[1u8], index as u64)?;
+        crate::os::write_all_at(&self.file, &[1u8], index as u64)?;
         // Durability matters more than speed here: the whole point is that a
         // kill -9 mid-pull does not cost the bytes already on disk.
         self.file.sync_data()?;
@@ -152,6 +151,35 @@ impl ChunkMap {
     fn remove(self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Open the file a download fills, as a previous attempt left it or new,
+/// `size` bytes long so that workers can write at their own offsets in any
+/// order, and holding none of those bytes until they are written: what the
+/// file holds on disk is what has been fetched into it.
+///
+/// A Unix file system gives a sized file its blocks as they are written.
+/// NTFS gives an ordinary file all of them when it is sized, and fills it
+/// with zeros up to the first chunk written, which is the file's last (the
+/// queue is popped from its end). So on Windows the file is marked sparse
+/// before it is sized. A program that watches the pull from outside reads
+/// its progress off this file (superfluid does: basert draws its bar only on
+/// a terminal), and on Windows it read the whole size from the first moment.
+/// Where the volume has no sparse files the mark fails and the file is sized
+/// as an ordinary one.
+fn open_partial(partial: &Path, size: u64) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(partial)
+        .with_context(|| format!("opening {}", partial.display()))?;
+    if file.metadata()?.len() != size {
+        let _ = crate::os::set_sparse(&file, true);
+        file.set_len(size)?;
+    }
+    Ok(file)
 }
 
 /// Byte range covered by chunk `index`.
@@ -186,17 +214,7 @@ pub fn download_ranged(
     }
 
     let partial = PathBuf::from(format!("{}.partial", dst.display()));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&partial)
-        .with_context(|| format!("opening {}", partial.display()))?;
-    // Preallocate so workers can write at their own offsets in any order.
-    if file.metadata()?.len() != size {
-        file.set_len(size)?;
-    }
+    let file = open_partial(&partial, size)?;
 
     let map = ChunkMap::open(PathBuf::from(format!("{}.chunks", dst.display())), chunks)?;
     let pending: Vec<usize> = (0..chunks).filter(|i| !map.done[*i]).collect();
@@ -261,8 +279,7 @@ pub fn download_ranged(
                                 ));
                                 return;
                             }
-                            if let Err(e) = file
-                                .write_all_at(&bytes, range.start)
+                            if let Err(e) = crate::os::write_all_at(&file, &bytes, range.start)
                                 .with_context(|| format!("writing {filename} at {}", range.start))
                                 .and_then(|()| map.mark(index))
                             {
@@ -290,6 +307,8 @@ pub fn download_ranged(
         return Err(e);
     }
 
+    // Every chunk is in it: the file is installed as an ordinary one.
+    let _ = crate::os::set_sparse(&file, false);
     file.sync_all()?;
     let written = file.metadata()?.len();
     if written != size {
@@ -371,6 +390,39 @@ mod tests {
             next = r.end;
         }
         assert_eq!(next, size);
+    }
+
+    #[test]
+    fn a_partial_is_sized_whole_and_holds_only_the_chunks_written() {
+        // 64 MiB: APFS gives a file of 16 MiB or less all of its blocks on
+        // the first write to it.
+        const SIZE: u64 = 64 << 20;
+        const CHUNK: u64 = 1 << 20;
+        let tmp = tempfile::tempdir().unwrap();
+        let partial = tmp.path().join("blob.partial");
+        let file = open_partial(&partial, SIZE).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), SIZE);
+        // What a watcher of the pull reads before any chunk has landed. On
+        // Windows an ordinary file held all 64 MiB here.
+        let sized = crate::os::allocated(&partial).unwrap();
+        assert!(sized < CHUNK, "nothing is fetched, yet it holds {sized}");
+        // The last chunk lands first.
+        let last = vec![7u8; CHUNK as usize];
+        crate::os::write_all_at(&file, &last, SIZE - CHUNK).unwrap();
+        file.sync_all().unwrap();
+        let held = crate::os::allocated(&partial).unwrap();
+        assert!(
+            (CHUNK..SIZE / 2).contains(&held),
+            "one chunk of {CHUNK} is fetched, and it holds {held}"
+        );
+        drop(file);
+
+        // A resumed pull opens the same file, with what it held.
+        let again = open_partial(&partial, SIZE).unwrap();
+        let mut tail = [0u8; 4];
+        crate::os::read_exact_at(&again, &mut tail, SIZE - 4).unwrap();
+        assert_eq!(tail, [7u8; 4]);
+        assert_eq!(crate::os::allocated(&partial).unwrap(), held);
     }
 
     #[test]

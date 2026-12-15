@@ -10,15 +10,17 @@
 //   basecompute-basert-darwin-arm64-<v>.tgz      engine for Apple Silicon
 //   basecompute-basert-linux-arm64-cuda-<v>.tgz  engine for Linux/arm64 CUDA
 //   basecompute-basert-linux-x64-rocm-<v>.tgz    engine for Linux/x86-64 ROCm
+//   basecompute-basert-win32-x64-rocm-<v>.tgz    engine for Windows/x86-64 ROCm
 //   basecompute-basert-<v>.tgz                   bindings + `basert` command
 //
 // The engine is split out so each machine downloads only its own (esbuild and
 // biome ship the same way): the main package lists the engine packages as
 // optionalDependencies, and npm skips those whose os/cpu don't match.
 //
-// The macOS and CUDA bundles are in every release. The ROCm one is optional:
-// the engine's release pipeline ships a release without it when its AMD
-// runner is off, and then there is no ROCm package to build or depend on.
+// The macOS and CUDA bundles are in every release. The ROCm ones (Linux and
+// Windows) are optional: the engine's release pipeline ships a release
+// without one when its AMD runner is off, and then there is no package for it
+// to build or depend on.
 //
 // --engines names the engine packages this release publishes, comma-separated
 // (default: every one built). Every engine tarball is still built, for
@@ -83,6 +85,14 @@ const PLATFORMS = [
     cpu: ["x64"],
     libc: ["glibc"],
     optional: true, // not in a release built without its AMD runner
+  },
+  {
+    bundle: "basert-engine-windows-x64-rocm",
+    name: `${SCOPE}/basert-win32-x64-rocm`,
+    description: "BaseRT engine for Windows/x86-64 with AMD ROCm (Strix Halo / Strix Point)",
+    os: ["win32"],
+    cpu: ["x64"],
+    optional: true, // not in a release built without its Windows runner
   },
 ];
 

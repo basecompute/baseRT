@@ -860,7 +860,7 @@ mod tests {
             let blob = blobs.join(format!("etag-{filename}"));
             std::fs::write(&blob, bytes).unwrap();
             let pointer = snap.join(filename);
-            std::os::unix::fs::symlink(&blob, &pointer).unwrap();
+            crate::os::link_file(&blob, &pointer).unwrap();
             pointer
         }
     }
@@ -891,6 +891,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // staged pointers are symbolic links here; on Windows a hard link is moved and the blob stays until cleanup
     fn install_moves_owned_blob_then_cleanup_leaves_one_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let f = StagedFetcher {

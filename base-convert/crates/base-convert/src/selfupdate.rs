@@ -11,6 +11,26 @@
 //! self use`; older ones are removed, unless a server still runs on one or it
 //! holds a `keep` file.
 //!
+//! On Windows an ordinary user may make no symbolic link, and a file a
+//! process has open or loaded cannot be removed or replaced. There the
+//! layout is the same but for its links: `<root>` is `%USERPROFILE%\.basert`
+//! (`$BASERT_INSTALL_DIR` instead), each release is unpacked whole under
+//! `<root>\versions\<v>\`, and `versions\current` is a directory junction to
+//! the one in use (a link to a directory any user may make), which is itself
+//! the directory on the user's PATH: `<root>` holds no link per file. The
+//! junction is turned by making the new one beside it, renaming the old one
+//! aside and the new one into its place (a junction cannot be renamed over
+//! another), so for that instant `basert` is not found on PATH. A program
+//! started through it runs from the version's own files, which nothing
+//! changes. The install script, `install.ps1`, unpacks a release and has its
+//! launcher place it (`basert self install`), as `install.sh` does. A version
+//! that is to go stays while a process runs a program of it or has one of
+//! its libraries loaded, or while it cannot be renamed aside whole: it is
+//! removed by a later update or `self use` once nothing uses it, never in
+//! part. superfluid is beside it in `<root>\superfluid\`, updated with it as
+//! elsewhere. A copy the install script did not place (a bundle unpacked by
+//! hand) is not changed.
+//!
 //! A copy the install script placed before this layout (the release's files
 //! directly in `<root>`, beside a `.release` stamp) is moved under it by the
 //! first update, as the version to go back to. A copy a package manager placed
@@ -282,7 +302,8 @@ impl Installed {
 }
 
 pub fn installed_as(exe: &Path) -> Installed {
-    let real = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    // On Windows through `versions\current`, a junction, to the version.
+    let real = canonical(exe);
     let dir = real.parent().unwrap_or(Path::new("/")).to_path_buf();
     if let (Some(version), Some(versions)) =
         (dir.file_name().and_then(|n| n.to_str()), dir.parent())
@@ -299,7 +320,8 @@ pub fn installed_as(exe: &Path) -> Installed {
     // A package keeps the release's layout too, so it is told apart by its
     // file, not by where it is.
     let named = package_manager(&dir);
-    if named.is_none() && dir.join(STAMP).is_file() {
+    // No install script ever placed a release in place on Windows.
+    if named.is_none() && dir.join(STAMP).is_file() && cfg!(unix) {
         return Installed::InPlace { root: dir };
     }
     match delegate(&real, named) {
@@ -309,8 +331,15 @@ pub fn installed_as(exe: &Path) -> Installed {
             command: Some(d.command().to_string()),
         },
         None => Installed::Other {
-            how: match real.to_string_lossy().contains("/target/") {
+            how: match real.to_string_lossy().contains("/target/")
+                || (cfg!(windows) && real.to_string_lossy().contains("\\target\\"))
+            {
                 true => "it is a source build: build it again",
+                false if cfg!(windows) => {
+                    "the install script did not place it: install basert with install.ps1 \
+                     (https://github.com/basecompute/baseRT#install), which `basert self` then \
+                     updates"
+                }
                 false => "the install script did not place it: update it the way it was installed",
             }
             .to_string(),
@@ -403,21 +432,24 @@ fn delegate(exe: &Path, named: Option<(String, String)>) -> Option<Delegate> {
 
 /// Whether this user may write `path`, as the manager would need to.
 fn writable(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c` is a NUL-terminated path that outlives the call.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    base_hub::os::writable(path)
 }
 
 /// Whether `path` is this user's own to change: they may write it and it is
 /// theirs (as root, every path is writable, another user's too).
+#[cfg(unix)]
 fn ours(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid cannot fail.
     let me = unsafe { libc::geteuid() };
     writable(path) && fs::metadata(path).is_ok_and(|m| m.uid() == me)
+}
+
+/// Whether `path` is this user's own to change. On Windows, where an
+/// administrator does not write everything, whether they may write it.
+#[cfg(windows)]
+fn ours(path: &Path) -> bool {
+    writable(path)
 }
 
 /// `tool` in the directories of the PATH value `path`, those named in full
@@ -776,13 +808,14 @@ pub fn platform() -> Result<&'static str> {
 }
 
 /// One engine per OS and CPU: Metal on Apple silicon, CUDA on Linux arm64
-/// (GB10), ROCm on Linux x86-64 (AMD Strix Halo and Strix Point; one bundle
-/// carries both chips' kernels).
+/// (GB10), ROCm on Linux and Windows x86-64 (AMD Strix Halo and Strix Point;
+/// one bundle carries both chips' kernels).
 fn platform_for(os: &str, arch: &str) -> Result<&'static str> {
     match (os, arch) {
         ("macos", "aarch64") => Ok("macos-arm64"),
         ("linux", "aarch64") => Ok("linux-arm64-cuda"),
         ("linux", "x86_64") => Ok("linux-x64-rocm"),
+        ("windows", "x86_64") => Ok("windows-x64-rocm"),
         (os, arch) => bail!("no basert release is published for {os}/{arch}"),
     }
 }
@@ -908,6 +941,11 @@ fn launcher_version(launcher: &Path) -> Result<String> {
 
 // --- the versions layout -----------------------------------------------------
 
+/// The launcher's file name in a release: `basert`, `basert.exe` on Windows.
+fn launcher_name() -> String {
+    base_hub::os::exe_name("basert")
+}
+
 /// A release file, by name: what the install script replaces in its install
 /// directory. Anything else there (superfluid's directory, the user's own) is
 /// left alone.
@@ -950,7 +988,7 @@ impl Layout {
     }
 
     fn launcher(&self, v: &str) -> PathBuf {
-        self.version_dir(v).join("basert")
+        self.version_dir(v).join(launcher_name())
     }
 
     pub fn current(&self) -> Option<String> {
@@ -1047,6 +1085,10 @@ impl Layout {
         let Some(v) = self.current() else {
             bail!("no version is in use in {}", self.versions().display());
         };
+        // PATH names `versions\current` itself there: no link per file.
+        if cfg!(windows) {
+            return Ok(Vec::new());
+        }
         let through = Path::new("versions").join("current");
         let mut notes = Vec::new();
         let names = members(&self.version_dir(&v));
@@ -1099,10 +1141,16 @@ impl Layout {
     }
 
     /// Removes every version but the one in use, the one before it, one
-    /// holding a `keep` file and one a server still runs on.
-    fn prune(&self) -> Result<Vec<String>> {
+    /// holding a `keep` file and one a server still runs on: the versions
+    /// removed, and on Windows those that stay because a process uses them.
+    fn prune(&self) -> Result<(Vec<String>, Vec<String>)> {
         let (current, previous) = (self.current(), self.previous());
         let mut gone = Vec::new();
+        // Only on Windows does a version stay because a process uses it.
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut used = Vec::new();
+        #[cfg(windows)]
+        self.clear_removed();
         for v in self.on_disk() {
             let dir = self.version_dir(&v);
             if Some(&v) == current.as_ref()
@@ -1112,10 +1160,53 @@ impl Layout {
             {
                 continue;
             }
+            #[cfg(windows)]
+            if !self.remove_unused(&v)? {
+                used.push(v);
+                continue;
+            }
+            #[cfg(not(windows))]
             fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
             gone.push(v);
         }
-        Ok(gone)
+        Ok((gone, used))
+    }
+
+    /// Where a version goes on Windows on its way out: renamed there whole
+    /// first, then removed.
+    #[cfg(windows)]
+    fn removed(&self) -> PathBuf {
+        self.versions().join(".staging").join("removed")
+    }
+
+    /// Version `v` removed, unless a process uses it: runs one of its
+    /// programs or has one of its libraries loaded, or holds a file of it
+    /// open, which keeps the whole from being renamed aside. Whether it went.
+    /// A file that cannot go yet is left in the removed folder, which a later
+    /// prune clears; the version itself is never left in part.
+    #[cfg(windows)]
+    fn remove_unused(&self, v: &str) -> Result<bool> {
+        let dir = self.version_dir(v);
+        if !processes_using(&dir).is_empty() {
+            return Ok(false);
+        }
+        let aside = self.removed().join(format!("{v}-{}", std::process::id()));
+        fs::create_dir_all(self.removed())
+            .with_context(|| format!("creating {}", self.removed().display()))?;
+        let _ = fs::remove_dir_all(&aside);
+        if fs::rename(&dir, &aside).is_err() {
+            return Ok(false);
+        }
+        let _ = fs::remove_dir_all(&aside);
+        Ok(true)
+    }
+
+    /// What earlier prunes left in the removed folder, as far as it can go now.
+    #[cfg(windows)]
+    fn clear_removed(&self) {
+        for entry in fs::read_dir(self.removed()).into_iter().flatten().flatten() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -1144,9 +1235,42 @@ fn relink(link: &Path, target: &Path) -> Result<()> {
     let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
     let tmp = link.with_file_name(format!(".{name}.tmp"));
     let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp)
-        .with_context(|| format!("creating {}", tmp.display()))?;
-    fs::rename(&tmp, link).with_context(|| format!("replacing {}", link.display()))
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        fs::rename(&tmp, link).with_context(|| format!("replacing {}", link.display()))
+    }
+    // A directory junction to the target's absolute path (only `current`, a
+    // directory, is linked on Windows). A junction is not renamed over
+    // another: the old one is renamed aside first, and back if the new one
+    // cannot take its place.
+    #[cfg(windows)]
+    {
+        let target = link.parent().unwrap_or(Path::new(".")).join(target);
+        let _ = fs::remove_dir(&tmp);
+        base_hub::os::junction(&target, &tmp)
+            .with_context(|| format!("creating {} -> {}", tmp.display(), target.display()))?;
+        let old = link.with_file_name(format!(".{name}.old"));
+        let _ = fs::remove_dir(&old);
+        let had = fs::symlink_metadata(link).is_ok();
+        if had {
+            if let Err(e) = fs::rename(link, &old) {
+                let _ = fs::remove_dir(&tmp);
+                return Err(e).with_context(|| format!("moving {} aside", link.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, link) {
+            if had {
+                let _ = fs::rename(&old, link);
+            }
+            let _ = fs::remove_dir(&tmp);
+            return Err(e).with_context(|| format!("replacing {}", link.display()));
+        }
+        // The junction alone: what it reached stays.
+        let _ = fs::remove_dir(&old);
+        Ok(())
+    }
 }
 
 /// A server records the engine it runs on, so that no update removes or
@@ -1188,8 +1312,10 @@ fn serving_records() -> Option<PathBuf> {
     crate::serve::state_dir().ok().map(|d| d.join("serving"))
 }
 
+/// `path`'s real path (as a user writes it on Windows: no `\\?\`), or
+/// `path` when it has none.
 fn canonical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    base_hub::os::plain_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// The live servers `records` names on the engine in `dir`; the records of
@@ -1291,9 +1417,7 @@ fn pid_list(pids: &[i32]) -> String {
 }
 
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 delivers nothing; it only asks whether the process exists.
-    let r = unsafe { libc::kill(pid, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    base_hub::os::process_alive(pid)
 }
 
 /// Only one `basert self` changes a layout at a time.
@@ -1345,7 +1469,10 @@ impl Drop for Lock {
 fn copy_entry(from: &Path, to: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
     if meta.file_type().is_symlink() {
+        #[cfg(unix)]
         std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+        #[cfg(not(unix))]
+        fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
     } else if meta.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)?.flatten() {
@@ -1367,7 +1494,7 @@ fn keep_in_place(layout: &Layout, say: &mut dyn FnMut(&str)) -> Result<String> {
         None => launcher_version(&layout.root.join("basert"))?,
     };
     let dest = layout.version_dir(&old);
-    if superfluid::is_executable(&dest.join("basert")) {
+    if superfluid::is_executable(&dest.join(launcher_name())) {
         return Ok(old);
     }
     let staging = layout
@@ -1407,7 +1534,7 @@ fn keep_in_place(layout: &Layout, say: &mut dyn FnMut(&str)) -> Result<String> {
 fn place(layout: &Layout, release: &Release, say: &mut dyn FnMut(&str)) -> Result<bool> {
     let dest = layout.version_dir(&release.version);
     let stamped = fs::read_to_string(dest.join(STAMP)).unwrap_or_default();
-    if superfluid::is_executable(&dest.join("basert")) && stamped.trim() == release.tag {
+    if superfluid::is_executable(&dest.join(launcher_name())) && stamped.trim() == release.tag {
         return Ok(false);
     }
     // Another copy is there (cut short, or another build of the tag): a server
@@ -1446,7 +1573,7 @@ fn place(layout: &Layout, release: &Release, say: &mut dyn FnMut(&str)) -> Resul
     let unpacked = stage.path().join("unpacked");
     fs::create_dir(&unpacked)?;
     superfluid::untar(&tarball, &unpacked)?;
-    let said = launcher_version(&unpacked.join("basert"))
+    let said = launcher_version(&unpacked.join(launcher_name()))
         .with_context(|| format!("{} holds no basert launcher that runs", release.tarball))?;
     if said != release.version {
         bail!(
@@ -2019,8 +2146,18 @@ fn switch(
         say(&note);
     }
     match layout.prune() {
-        Ok(gone) if !gone.is_empty() => say(&format!("removed {}", gone.join(", "))),
-        Ok(_) => {}
+        Ok((gone, used)) => {
+            if !gone.is_empty() {
+                say(&format!("removed {}", gone.join(", ")));
+            }
+            if !used.is_empty() {
+                say(&format!(
+                    "{} stays while a program uses it; a later update or `basert self use` \
+                     removes it",
+                    used.join(", ")
+                ));
+            }
+        }
         Err(e) => say(&format!(
             "an older version was not removed ({e:#}); the next update tries again"
         )),
@@ -2093,11 +2230,13 @@ fn install_from(from: &Path, root: Option<PathBuf>, say: &mut dyn FnMut(&str)) -
         },
     };
     let layout = Layout { root };
-    let v = launcher_version(&from.join("basert"))?;
+    let v = launcher_version(&from.join(launcher_name()))?;
     let tag = format!("v{v}");
     let _lock = Lock::take(&layout)?;
+    // No install script placed a release in place on Windows.
     let in_place = fs::symlink_metadata(layout.root.join("basert")).is_ok_and(|m| m.is_file())
-        && layout.stamped().is_some();
+        && layout.stamped().is_some()
+        && cfg!(unix);
     let kept = match in_place {
         true => {
             flat_unused(&layout.root, Run::Asked)?;
@@ -2109,7 +2248,7 @@ fn install_from(from: &Path, root: Option<PathBuf>, say: &mut dyn FnMut(&str)) -
     // A server on that version reads its engine by its path, and its record
     // is in it: it stays, and is made the one in use.
     let pids = servers_on_version(&dest);
-    if !pids.is_empty() && superfluid::is_executable(&dest.join("basert")) {
+    if !pids.is_empty() && superfluid::is_executable(&dest.join(launcher_name())) {
         say(&format!(
             "basert {v} in {} stays as it is: a server runs on it (pid {}); {} is not placed",
             dest.display(),
@@ -2665,15 +2804,15 @@ fn record() {
 /// `self check --background`: `--record` in a process of its own, which
 /// outlives this one (and the launch that ran this, which waits only for this).
 fn background() -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    Command::new(this_exe()?)
+    let mut command = Command::new(this_exe()?);
+    command
         .args(["self", "check", "--record"])
         .env(NO_CHECK_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Its own process group: a Ctrl-C at the terminal is not for it.
-        .process_group(0)
+        .stderr(Stdio::null());
+    // Its own process group: a Ctrl-C at the terminal is not for it.
+    base_hub::os::detach(&mut command)
         .spawn()
         .context("starting the update check")?;
     Ok(())
@@ -3094,7 +3233,11 @@ pub fn at_launch(args: &[OsString], no_update: bool) {
     let wait = update_wait(&env, settings.as_deref());
     let out = wait.out(now);
     // SAFETY: geteuid cannot fail.
+    #[cfg(unix)]
     let as_root = unsafe { libc::geteuid() } == 0;
+    // An administrator's console updates as its user would.
+    #[cfg(windows)]
+    let as_root = false;
     let blocked = auto_update_blocked(args, terminal, as_root, no_update, &env, &setting);
     let have = superfluid::Install::locate()
         .ok()
@@ -3139,6 +3282,7 @@ fn note_in_check(path: &Path, check: &Check, change: impl FnOnce(&mut Check)) {
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_interrupt(_: libc::c_int) {
     // A second Ctrl-C is not waited on: it stops basert, as it would have.
     if INTERRUPTED.swap(true, Ordering::SeqCst) {
@@ -3153,8 +3297,23 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// While held, a Ctrl-C stops the automatic update in its next step rather
 /// than the command it came before (a second one stops basert). Dropped, the
 /// command goes on as if none had come.
+#[cfg(unix)]
 struct CatchInterrupt(libc::sighandler_t);
 
+/// On Windows a Ctrl-C during an automatic update stops basert, as it does
+/// any command: the update changes nothing before its last step.
+#[cfg(windows)]
+struct CatchInterrupt;
+
+#[cfg(windows)]
+impl CatchInterrupt {
+    fn new() -> CatchInterrupt {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        CatchInterrupt
+    }
+}
+
+#[cfg(unix)]
 impl CatchInterrupt {
     fn new() -> CatchInterrupt {
         INTERRUPTED.store(false, Ordering::SeqCst);
@@ -3165,6 +3324,7 @@ impl CatchInterrupt {
     }
 }
 
+#[cfg(unix)]
 impl Drop for CatchInterrupt {
     fn drop(&mut self) {
         // SAFETY: puts back the disposition `new` replaced.
@@ -3312,13 +3472,19 @@ fn update_at_launch(
         "basert {v} is in use · `basert self use {VERSION}` goes back · `{OFF_COMMAND}` turns \
          automatic updates off"
     );
-    use std::os::unix::process::CommandExt;
     let launcher = layout.launcher(&v);
     let mut again = Command::new(&launcher);
-    if let Some(arg0) = std::env::args_os().next() {
-        again.arg0(arg0);
-    }
-    let err = again.args(args).env(UPDATED_FROM_ENV, VERSION).exec();
+    #[cfg(unix)]
+    let err = {
+        use std::os::unix::process::CommandExt;
+        if let Some(arg0) = std::env::args_os().next() {
+            again.arg0(arg0);
+        }
+        again.args(args).env(UPDATED_FROM_ENV, VERSION).exec()
+    };
+    // No exec: the new release runs as a child this process exits with.
+    #[cfg(windows)]
+    let err = base_hub::os::replace_process(again.args(args).env(UPDATED_FROM_ENV, VERSION));
     eprintln!(
         "basert {v} did not start ({err}): this command runs on {VERSION}; the next one runs on {v}"
     );
@@ -3553,7 +3719,7 @@ fn update_in_background(exe: &Path, newest: &str, check: &Check, path: &Path) ->
     else {
         return false;
     };
-    match superfluid::flock(&lock, libc::LOCK_EX | libc::LOCK_NB) {
+    match base_hub::os::lock_exclusive(&lock, false) {
         Ok(true) => {}
         Ok(false) => return true,
         Err(_) => return false,
@@ -3606,6 +3772,7 @@ fn update_in_background(exe: &Path, newest: &str, check: &Check, path: &Path) ->
 /// own that outlives this one (through a shell that exits at once), in the
 /// state directory, its output appended to `log`: it runs `argv` once this
 /// process is done.
+#[cfg(unix)]
 fn start_detached(
     manager: &str,
     argv: &[String],
@@ -3667,6 +3834,19 @@ fn start_detached(
     Ok(())
 }
 
+/// No package manager installs basert on Windows, so no launch queues one.
+#[cfg(windows)]
+fn start_detached(
+    _manager: &str,
+    _argv: &[String],
+    _path_first: Option<PathBuf>,
+    _dir: &Path,
+    _log: &Path,
+    _newest: &str,
+) -> Result<()> {
+    bail!("no package manager installs basert on Windows")
+}
+
 /// `self run-manager`: the manager's command `argv`, once the launch that
 /// started this (`after`) is done, since it runs from the copy in `dir` the
 /// manager replaces, and while no server runs on that copy (a server's
@@ -3681,6 +3861,7 @@ fn run_manager(
     path_first: Option<PathBuf>,
     argv: &[String],
 ) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     while alive(after) {
         std::thread::sleep(Duration::from_millis(200));
@@ -3758,7 +3939,10 @@ fn run_manager(
     if !still_on(release) {
         return Ok(());
     }
+    #[cfg(unix)]
     let err = command(argv).exec();
+    #[cfg(windows)]
+    let err = base_hub::os::replace_process(&mut command(argv));
     bail!("running {}: {err}", argv[0])
 }
 
@@ -3812,6 +3996,7 @@ pub(crate) fn running_from(dir: &Path) -> Vec<i32> {
 }
 
 /// [`running_from`], among the executables `keep` accepts.
+#[cfg(unix)]
 fn processes_running(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<i32> {
     let Ok(dir) = fs::canonicalize(dir) else {
         return Vec::new();
@@ -3819,6 +4004,49 @@ fn processes_running(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<i32> {
     other_processes()
         .into_iter()
         .filter(|(_, exe)| exe.starts_with(&dir) && keep(exe))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// [`running_from`], among the executables `keep` accepts. Windows reports
+/// a program by the path it was started by: through `versions\current`, a
+/// junction, or by a short name; such a path is resolved as `dir` is.
+#[cfg(windows)]
+fn processes_running(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<i32> {
+    let Ok(dir) = fs::canonicalize(dir).map(base_hub::os::plain_path) else {
+        return Vec::new();
+    };
+    other_processes()
+        .into_iter()
+        .filter(|(_, exe)| runs_under(exe, &dir) && keep(exe))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Whether `path`, as Windows reports a program or a library, is under the
+/// real path `dir`; names compared without regard to case.
+#[cfg(windows)]
+fn runs_under(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let dir = lower(dir);
+    lower(path).starts_with(&dir) || lower(&canonical(path)).starts_with(&dir)
+}
+
+/// The other processes that run a program under `dir` or have one of its
+/// libraries loaded (the engine superfluid's worker loads), by pid.
+#[cfg(windows)]
+fn processes_using(dir: &Path) -> Vec<i32> {
+    let Ok(dir) = fs::canonicalize(dir).map(base_hub::os::plain_path) else {
+        return Vec::new();
+    };
+    other_processes()
+        .into_iter()
+        .filter(|(pid, exe)| {
+            runs_under(exe, &dir)
+                || base_hub::os::modules_of(*pid)
+                    .iter()
+                    .any(|m| runs_under(m, &dir))
+        })
         .map(|(p, _)| p)
         .collect()
 }
@@ -3871,12 +4099,18 @@ fn other_processes() -> Vec<(i32, PathBuf)> {
         .collect()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn other_processes() -> Vec<(i32, PathBuf)> {
+    base_hub::os::processes()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn other_processes() -> Vec<(i32, PathBuf)> {
     Vec::new()
 }
 
-#[cfg(test)]
+// Fakes are shell scripts and links are symbolic: Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -4002,7 +4236,11 @@ mod tests {
             err.contains("no basert release is published for macos/x86_64"),
             "{err}"
         );
-        assert!(platform_for("windows", "x86_64").is_err());
+        assert_eq!(
+            platform_for("windows", "x86_64").unwrap(),
+            "windows-x64-rocm"
+        );
+        assert!(platform_for("windows", "aarch64").is_err());
 
         // A release with all three bundles: Linux x86-64 takes the ROCm one.
         let listing = json!([listed(
@@ -4212,7 +4450,7 @@ mod tests {
         .unwrap();
         layout.set_current("0.4.4").unwrap();
         layout.set_current("0.4.5").unwrap();
-        let gone = layout.prune().unwrap();
+        let (gone, _) = layout.prune().unwrap();
         assert_eq!(gone, ["0.4.3", "0.4.0"]);
         assert_eq!(layout.on_disk(), ["0.4.5", "0.4.4", "0.4.2", "0.4.1"]);
     }
@@ -5553,5 +5791,205 @@ mod tests {
         assert_eq!(servers_recorded(&records, &engine), [me]);
         assert!(!records.join("2147483646").exists());
         assert!(servers_recorded(&records, tmp.path()).is_empty());
+    }
+}
+
+// The Windows layout: `versions\current` a junction, nothing linked in the
+// root, and a version a process uses kept until it stops.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// A version directory: a launcher (any file named so counts), an engine
+    /// library and the stamp a placed release has.
+    fn release_dir(dir: &Path, version: &str) {
+        fs::create_dir_all(dir.join("include").join("baseRT")).unwrap();
+        fs::write(dir.join("basert.exe"), version).unwrap();
+        fs::write(dir.join("baseRT.dll"), version).unwrap();
+        fs::write(dir.join(STAMP), format!("v{version}\n")).unwrap();
+    }
+
+    fn layout_in(tmp: &TempDir) -> Layout {
+        Layout {
+            root: canonical(tmp.path()),
+        }
+    }
+
+    #[test]
+    fn current_is_a_junction_turned_from_version_to_version_with_nothing_linked_in_the_root() {
+        let tmp = TempDir::new().unwrap();
+        let layout = layout_in(&tmp);
+        for v in ["0.6.0", "0.6.1"] {
+            release_dir(&layout.version_dir(v), v);
+        }
+        layout.set_current("0.6.0").unwrap();
+        assert_eq!(layout.current().as_deref(), Some("0.6.0"));
+        let current = layout.versions().join("current");
+        assert_eq!(
+            fs::read_to_string(current.join("basert.exe")).unwrap(),
+            "0.6.0"
+        );
+        layout.set_current("0.6.1").unwrap();
+        assert_eq!(layout.current().as_deref(), Some("0.6.1"));
+        assert_eq!(layout.previous().as_deref(), Some("0.6.0"));
+        assert_eq!(
+            fs::read_to_string(current.join("baseRT.dll")).unwrap(),
+            "0.6.1"
+        );
+        // The junction alone was turned: both versions are whole.
+        assert_eq!(
+            fs::read_to_string(layout.version_dir("0.6.0").join("basert.exe")).unwrap(),
+            "0.6.0"
+        );
+        assert!(layout.link().unwrap().is_empty());
+        let mut in_root: Vec<String> = fs::read_dir(&layout.root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        in_root.sort();
+        assert_eq!(in_root, ["versions"]);
+        let mut in_versions: Vec<String> = fs::read_dir(layout.versions())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        in_versions.sort();
+        assert_eq!(in_versions, ["0.6.0", "0.6.1", "current", "previous"]);
+        assert!(layout.set_current("0.6.9").is_err());
+        assert_eq!(layout.current().as_deref(), Some("0.6.1"));
+    }
+
+    #[test]
+    fn a_launcher_run_through_current_belongs_to_its_version_and_root() {
+        let tmp = TempDir::new().unwrap();
+        let layout = layout_in(&tmp);
+        release_dir(&layout.version_dir("0.6.0"), "0.6.0");
+        layout.set_current("0.6.0").unwrap();
+        let through = layout.versions().join("current").join("basert.exe");
+        assert_eq!(
+            installed_as(&through),
+            Installed::Managed {
+                root: layout.root.clone(),
+                version: "0.6.0".to_string()
+            }
+        );
+        assert!(!layout.root.to_string_lossy().starts_with(r"\\?\"));
+        // A bundle unpacked by hand, even one holding a stamp, is not changed.
+        let loose = tmp.path().join("loose");
+        release_dir(&loose, "0.6.0");
+        match installed_as(&loose.join("basert.exe")) {
+            Installed::Other { how, command, .. } => {
+                assert!(how.contains("install.ps1"), "{how}");
+                assert_eq!(command, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_version_a_process_runs_from_stays_whole_until_it_stops() {
+        let tmp = TempDir::new().unwrap();
+        let layout = layout_in(&tmp);
+        for v in ["0.6.0", "0.6.1", "0.6.2", "0.6.3"] {
+            release_dir(&layout.version_dir(v), v);
+        }
+        // A program of 0.6.0 runs: a copy of cmd that waits.
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let cmd = layout.version_dir("0.6.0").join("basert-chat.exe");
+        fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &cmd).unwrap();
+        let mut running = Command::new(&cmd)
+            .args(["/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while running_from(&layout.version_dir("0.6.0")).is_empty()
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            running_from(&layout.version_dir("0.6.0")),
+            [running.id() as i32]
+        );
+        layout.set_current("0.6.2").unwrap();
+        layout.set_current("0.6.3").unwrap();
+        let (gone, used) = layout.prune().unwrap();
+        assert_eq!(
+            (gone, used),
+            (vec!["0.6.1".to_string()], vec!["0.6.0".to_string()])
+        );
+        for name in ["basert.exe", "baseRT.dll", "basert-chat.exe"] {
+            assert!(layout.version_dir("0.6.0").join(name).is_file(), "{name}");
+        }
+        let _ = running.kill();
+        let _ = running.wait();
+        let (gone, used) = layout.prune().unwrap();
+        assert_eq!((gone, used), (vec!["0.6.0".to_string()], vec![]));
+        assert_eq!(layout.on_disk(), ["0.6.3", "0.6.2"]);
+        // Nothing is left on its way out.
+        layout.prune().unwrap();
+        assert_eq!(
+            fs::read_dir(layout.removed())
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
+        );
+    }
+
+    #[test]
+    fn a_program_started_through_current_keeps_its_version_after_current_moves_on() {
+        let tmp = TempDir::new().unwrap();
+        let layout = layout_in(&tmp);
+        for v in ["0.6.0", "0.6.1", "0.6.2"] {
+            release_dir(&layout.version_dir(v), v);
+        }
+        let system = std::env::var_os("SystemRoot").unwrap();
+        fs::copy(
+            Path::new(&system).join("System32").join("cmd.exe"),
+            layout.version_dir("0.6.0").join("basert-chat.exe"),
+        )
+        .unwrap();
+        layout.set_current("0.6.0").unwrap();
+        // Windows reports it by this path, which reaches 0.6.2 once current
+        // has moved on: the version's files, open, keep it all the same.
+        let mut running = Command::new(layout.versions().join("current").join("basert-chat.exe"))
+            .args(["/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        layout.set_current("0.6.1").unwrap();
+        layout.set_current("0.6.2").unwrap();
+        let (gone, used) = layout.prune().unwrap();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert_eq!((gone, used), (vec![], vec!["0.6.0".to_string()]));
+        assert!(layout
+            .version_dir("0.6.0")
+            .join("basert-chat.exe")
+            .is_file());
+        assert!(layout.version_dir("0.6.0").join("baseRT.dll").is_file());
+    }
+
+    #[test]
+    fn a_file_held_open_keeps_its_version_whole() {
+        let tmp = TempDir::new().unwrap();
+        let layout = layout_in(&tmp);
+        for v in ["0.6.0", "0.6.1", "0.6.2"] {
+            release_dir(&layout.version_dir(v), v);
+        }
+        // Open as a program holds its file: no one may delete it meanwhile.
+        let held = fs::File::open(layout.version_dir("0.6.0").join("baseRT.dll")).unwrap();
+        layout.set_current("0.6.1").unwrap();
+        layout.set_current("0.6.2").unwrap();
+        let (gone, used) = layout.prune().unwrap();
+        assert_eq!((gone, used), (vec![], vec!["0.6.0".to_string()]));
+        assert!(layout.version_dir("0.6.0").join("basert.exe").is_file());
+        drop(held);
+        let (gone, _) = layout.prune().unwrap();
+        assert_eq!(gone, ["0.6.0"]);
     }
 }

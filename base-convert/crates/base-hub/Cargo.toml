@@ -21,10 +21,26 @@ ureq = "3"
 # The HTTP client handed to hf-hub, so downloads carry our own timeouts.
 # Version must track hf-hub's reqwest, or the `Client` types do not unify.
 reqwest = { version = "0.13", default-features = false }
-# flock for the per-destination reassembly lock.
-libc = "0.2"
 # A revision is one path segment of the tree URL, whatever characters it has.
 percent-encoding = "2"
+
+# The os module: flock for the per-destination reassembly lock and the
+# superfluid install locks, on Unix; LockFileEx, job objects, the console
+# control handler, directory junctions, a file's sparse mark and the process
+# list on Windows.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true
