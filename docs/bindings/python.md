@@ -17,7 +17,7 @@ step. Wheels are published for:
 - Linux x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU
   and the ROCm 10 runtime in `/opt/rocm/core-10.0`;
 - Windows 11 x86-64 with an AMD Strix Halo or Strix Point GPU, AMD's display
-  driver and AMD's HIP SDK for Windows (from 0.6.0).
+  driver (from 0.6.0).
 
 From a source checkout, install the module alone and give it an engine:
 

@@ -20,7 +20,7 @@ matches the machine, so don't install with `--omit=optional`:
 | `@basecompute/basert-darwin-arm64` | Apple Silicon, macOS 15 or later |
 | `@basecompute/basert-linux-arm64-cuda` | Linux arm64 with an NVIDIA GPU and the CUDA 13 runtime |
 | `@basecompute/basert-linux-x64-rocm` | Linux x86-64 with an AMD Strix Halo or Strix Point GPU and the ROCm 10 runtime |
-| `@basecompute/basert-win32-x64-rocm` | Windows 11 x86-64 with an AMD Strix Halo or Strix Point GPU, AMD's display driver and AMD's HIP SDK for Windows (from 0.6.0) |
+| `@basecompute/basert-win32-x64-rocm` | Windows 11 x86-64 with an AMD Strix Halo or Strix Point GPU and AMD's display driver (from 0.6.0) |
 
 From a source checkout:
 

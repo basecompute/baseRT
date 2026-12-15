@@ -49,8 +49,9 @@ One of:
   elsewhere Linux 6.18.4 or later
   ([AMD's list](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html)).
 - AMD Strix Halo or Strix Point on Windows 11 / x86-64 (from 0.6.0), with
-  AMD's display driver (AMD Software: Adrenalin Edition) and AMD's HIP SDK
-  for Windows ([details](docs/getting-started/installation.md#windows-from-060)).
+  AMD's display driver (AMD Software: Adrenalin Edition); the release carries
+  the AMD maths libraries, so AMD's HIP SDK is not needed
+  ([details](docs/getting-started/installation.md#windows-from-060)).
 
 On AMD, add AMD's ROCm 10 repository, then install the runtime with the BLAS
 kernels for your chip: `amdrocm-blas10.0-gfx1151` on Strix Halo,

@@ -26,8 +26,8 @@ One of:
   ([AMD's list](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html)).
 - **AMD on Windows (from 0.6.0).** Windows 11 on x86-64 with a Strix Halo
   (Radeon 8060S or 8050S) or Strix Point (Radeon 890M or 880M) GPU, AMD's
-  display driver (AMD Software: Adrenalin Edition) and AMD's HIP SDK for
-  Windows (7.2 is the tested one). See [Windows](#windows-from-060).
+  display driver (AMD Software: Adrenalin Edition); AMD's HIP SDK is not
+  needed. See [Windows](#windows-from-060).
 
 ### ROCm on AMD
 
@@ -443,7 +443,7 @@ basert superfluid status
 | `BASERT_NO_UPDATE_CHECK` | The same as `BASERT_NO_UPDATE` | unset |
 | `BASERT_UPDATE_WAIT_DAYS` | A whole number of days from 0 to 365: how long after a release is published automatic updates, and the line saying it is out, wait for it, over `updateWaitDays` in `settings.json`; any other value is ignored (see [The wait](#the-wait)) | the setting (`0`: as soon as it is out) |
 | `BASERT_CONFIG_DIR` | Where basert keeps `settings.json` (the `autoUpdate` and `updateWaitDays` settings) | `~/Library/Application Support/baseRT` (macOS), `~/.config/baseRT` (Linux), `%APPDATA%\baseRT` (Windows) |
-| `BASERT_HIP_SDK` | On Windows, the directory of AMD's HIP SDK when it is not where its installer put it | `HIP_PATH`, which the SDK's installer sets, else its default directory under `C:\Program Files\AMD\ROCm` |
+| `BASERT_HIP_SDK` | On Windows, an AMD HIP SDK directory whose `bin` the engine loads hipBLAS, hipBLASLt and rocBLAS from, instead of the copies the release carries | the release's copies beside `baseRT.dll`; for a source build, `HIP_PATH`, else the SDK's default directory under `C:\Program Files\AMD\ROCm` |
 | `BASERT_SUPERFLUID_AUTO_INSTALL` | `0` forbids `basert serve` to download Superfluid; `1` downloads without asking | ask in a terminal |
 | `BASERT_SUPERFLUID_DIR` | A directory of its own to run and install Superfluid in | see [above](#superfluid-the-server) |
 

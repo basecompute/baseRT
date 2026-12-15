@@ -75,7 +75,7 @@ One of:
 - AMD Strix Halo (Ryzen AI Max) or Strix Point / Gorgon Point (Ryzen AI 300
   or 400 with a Radeon 890M or 880M), Linux x86-64 with the ROCm 10 runtime.
 - AMD Strix Halo or Strix Point on Windows 11 x86-64 (from 0.6.0), with AMD's
-  display driver and AMD's HIP SDK for Windows.
+  display driver (the release carries the AMD maths libraries it needs).
 
 See [Installation](getting-started/installation.md#requirements) for the OS,
 kernel and driver details. To build the `basert` CLI yourself you need Rust

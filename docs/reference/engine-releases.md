@@ -21,7 +21,7 @@ bundle per platform, each with a `.sha256` file beside it:
 | `basert-engine-macos-arm64-<version>.tar.gz` | Apple Silicon, macOS 15 or later (Metal) |
 | `basert-engine-linux-arm64-cuda-<version>.tar.gz` | Linux arm64 with an NVIDIA GPU (GB10 / DGX Spark) and the CUDA 13 runtime (cuBLAS) |
 | `basert-engine-linux-x64-rocm-<version>.tar.gz` | Linux x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU and the ROCm 10 runtime in `/opt/rocm/core-10.0` (from 0.5.0) |
-| `basert-engine-windows-x64-rocm-<version>.tar.gz` | Windows 11 x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU, AMD's display driver and AMD's HIP SDK for Windows (from 0.6.0) |
+| `basert-engine-windows-x64-rocm-<version>.tar.gz` | Windows 11 x86-64 with an AMD Strix Halo (gfx1151) or Strix Point (gfx1150) GPU and AMD's display driver (from 0.6.0) |
 | `basert-engine-abi-<N>.txt` | The engine's C ABI number, in the name and in the file (from 0.4.0) |
 
 A bundle extracts flat — every file side by side, no top-level folder:
