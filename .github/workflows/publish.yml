@@ -531,9 +531,22 @@ jobs:
         with:
           name: packages
           path: ${{ runner.temp }}/out
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
+      # Not actions/setup-python: on Windows it runs python.org's installer,
+      # which fails unless the runner runs as an administrator ("Error
+      # happened during Python installation"), and this one does not.
+      # python.org's NuGet package is the same build as a plain zip.
+      - name: Python from python.org's NuGet package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $pkg = "$env:RUNNER_TEMP\python.zip"
+          $dir = "$env:RUNNER_TEMP\python"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/python/$env:PYTHON_VERSION/python.$env:PYTHON_VERSION.nupkg" -OutFile $pkg
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          Expand-Archive $pkg $dir
+          & "$dir\tools\python.exe" --version
+          if ($LASTEXITCODE) { exit 1 }
+          "$dir\tools" | Out-File -Append -Encoding ascii $env:GITHUB_PATH
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
