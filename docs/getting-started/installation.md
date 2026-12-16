@@ -115,7 +115,7 @@ rocBLAS), so AMD's HIP SDK is not needed. In PowerShell (Windows PowerShell
 5.1 or PowerShell 7), as yourself, not as an administrator:
 
 ```powershell
-irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex
+irm https://basecompute.co/install.ps1 | iex
 ```
 
 The script downloads the newest release with a Windows bundle, checks its
