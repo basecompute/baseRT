@@ -64,7 +64,7 @@ extern "C" {
 
 #define BASERT_VERSION_MAJOR 0
 #define BASERT_VERSION_MINOR 6
-#define BASERT_VERSION_PATCH 0
+#define BASERT_VERSION_PATCH 1
 
 /// Compile-time version, packed as `(MAJOR<<16) | (MINOR<<8) | PATCH`.
 /// Useful for `#if BASERT_VERSION >= 0x000200` feature checks.
@@ -201,10 +201,12 @@ void baseRT_set_kv_bits(int bits);
 /// `baseRT_set_kv_bits` encoding: 16 (f16), 8 (Q8_0), 4 (Q4_0), 84 (K at
 /// Q8_0, V at Q4_0), or 0 for a model with no KV cache. Differs from what
 /// was set whenever the loader overrode it — hybrid GDN / SSM, gpt-oss and
-/// MLA models force f16; a paged pool is uniform (84 → 8); a head_dim that
-/// is not a multiple of 32 cannot take the quantized blocks — and the load
-/// printed one `[baseRT] <path>: --kv-bits N requested, ...` line saying
-/// why. Serve this rather than the setting when reporting KV precision.
+/// MLA models force f16; a paged pool is uniform (84 → 8), and so is a
+/// contiguous cache on a backend without the mixed K-Q8 / V-Q4 kernels
+/// (Metal); a head_dim that is not a multiple of 32 cannot take the
+/// quantized blocks — and the load printed one `[baseRT] <path>: --kv-bits N
+/// requested, ...` line saying why. Serve this rather than the setting when
+/// reporting KV precision.
 int baseRT_kv_bits_effective(baseRT_model_t model);
 
 /// Enable engine diagnostics (RoPE/tokenizer/GPU/architecture dumps, the

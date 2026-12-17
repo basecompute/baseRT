@@ -106,6 +106,10 @@ pub struct ModelEntry {
     /// catalog row publishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// An installed row whose source publishes a newer file, as far as is
+    /// known without the network ([`crate::update::known_update`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::update::Update>,
 }
 
 /// Common interface implemented by each individual source.
@@ -208,6 +212,7 @@ impl LocalRegistry {
                 .ok()
                 .flatten()
                 .and_then(|s| s.file),
+            update: None,
         })
     }
 
@@ -490,6 +495,7 @@ impl Registry for CatalogRegistry {
                 source_kind: SourceKind::Catalog,
                 path: None,
                 file: Some(e.file.clone()).filter(|f| !f.is_empty()),
+                update: None,
             })
             .collect())
     }
@@ -625,6 +631,12 @@ impl MergedRegistry {
     /// `(id, variant)` with local winning.
     pub fn list(&self, include_remote: bool) -> Result<Vec<ModelEntry>> {
         let mut rows = self.local.list().context("scanning local models")?;
+        for r in &mut rows {
+            r.update = r
+                .path
+                .as_deref()
+                .and_then(|p| crate::update::known_update(&self.catalog, p));
+        }
         if include_remote {
             let have: std::collections::HashSet<(String, String)> = rows
                 .iter()

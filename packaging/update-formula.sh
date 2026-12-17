@@ -52,9 +52,9 @@ if [ -n "$rocm_sha" ]; then
       else
         <<~EOS
           The Linux x86-64 engine runs on AMD Strix Halo (gfx1151) and Strix Point
-          (gfx1150) GPUs and needs the ROCm 10 runtime in /opt/rocm/core-10.0:
-            sudo apt install amdrocm-blas10.0-gfx1151   # Strix Halo
-            sudo apt install amdrocm-blas10.0-gfx1150   # Strix Point
+          (gfx1150) GPUs. It carries the ROCm 10 runtime it was built with, so
+          the machine needs only the amdgpu kernel driver, and access to
+          /dev/kfd (the render group, where the desktop session does not grant it).
         EOS
       end"
 else

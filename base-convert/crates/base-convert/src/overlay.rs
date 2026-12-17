@@ -95,6 +95,12 @@ pub struct OverlayArgs {
     /// Do not refuse a sidecar whose fingerprint mismatches the checkpoint.
     #[arg(long)]
     pub no_fingerprint_check: bool,
+    /// The header's `created` stamp, in unix seconds, instead of the time
+    /// of the run. Two runs on the same input with the same value write
+    /// identical files, so a bundle's digest does not depend on when it was
+    /// packed. Without it the header records the current time.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    pub created: Option<u64>,
 }
 
 #[derive(Parser, Debug)]
@@ -857,6 +863,7 @@ fn overlay_context(
     awq_profile: Option<PathBuf>,
     awq_search_rows: usize,
     skip_fingerprint: bool,
+    created: Option<u64>,
 ) -> Result<QuantContext> {
     // gptq and k-quant entries get an rtn rule under their bundle dtype (the
     // profile validator knows neither) — their bytes come from the codes /
@@ -943,6 +950,7 @@ fn overlay_context(
         overlay: Some(plan),
         store: crate::StorePolicy::default(),
         activations: None,
+        created,
     })
 }
 
@@ -1006,6 +1014,7 @@ pub fn cmd_overlay(args: OverlayArgs) -> Result<()> {
         args.awq_profile.clone(),
         args.awq_search_rows,
         args.no_fingerprint_check,
+        args.created,
     )?;
     convert_hf(&args.input, &args.output, &ctx)?;
     eprintln!(
@@ -1586,7 +1595,7 @@ pub fn cmd_fakequant(args: FakequantArgs) -> Result<()> {
         values: None,
     };
     let spec_json = serde_json::json!({"tensors": {args.tensor.clone(): {"dtype": dtype}}});
-    let ctx = overlay_context(vec![entry], spec_json, None, 0, true)?;
+    let ctx = overlay_context(vec![entry], spec_json, None, 0, true, None)?;
     let dir = tempfile::tempdir().context("creating a temp dir for the fakequant overlay")?;
     let tmp = dir.path().join("fakequant.base");
     convert_hf(input, &tmp, &ctx)?;
@@ -1626,7 +1635,7 @@ mod tests {
         for (name, expected) in [("lm_head.weight", true), ("embed_tokens.weight", false)] {
             let spec = serde_json::json!({"tensors": {name: {"dtype": "f16"}}});
             let entries = parse_overlay_spec(&spec).unwrap();
-            let ctx = overlay_context(entries, spec, None, 0, false).unwrap();
+            let ctx = overlay_context(entries, spec, None, 0, false, None).unwrap();
             assert_eq!(ctx.synth_tied_head, expected);
         }
     }
@@ -1647,13 +1656,19 @@ mod tests {
     /// `pack_rtn`), for a fused 3-D expert tensor given as [E, N, K] or flat.
     #[test]
     fn gptq_3d_expert_codes_pack_like_convert_rtn() {
+        check_expert_pack(TensorDtype::BaseQ4, 4, 64);
+        check_expert_pack(TensorDtype::BaseQ4, 4, 128);
+        check_expert_pack(TensorDtype::BaseQ5, 5, 128);
+    }
+
+    fn check_expert_pack(dtype: TensorDtype, bits: u32, gs: usize) {
         let mut seed = 11u64;
-        let (e_n, n, k, gs) = (3usize, 8usize, 128usize, 64usize);
+        let (e_n, n, k) = (3usize, 8usize, 2 * gs);
         let w = randv(e_n * n * k, &mut seed, 0.7);
         let name = "layers.0.ffn_down_exps.weight";
         let shape = vec![e_n as u64, n as u64, k as u64];
         let cfg = base_quant::RtnConfig {
-            bits: 4,
+            bits,
             group_size: gs as u32,
             symmetric: false,
             scale_dtype: ScaleDtype::Bf16,
@@ -1706,7 +1721,7 @@ mod tests {
             let st = SafetensorsFile::open(&path).unwrap();
             let e = OverlaySpecEntry {
                 name: name.into(),
-                dtype: TensorDtype::BaseQ4,
+                dtype,
                 group_size: Some(gs as u32),
                 scale_dtype: Some(ScaleDtype::Bf16),
                 symmetric: None,

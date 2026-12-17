@@ -314,6 +314,23 @@ class StageEngineTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(self.libs(dest), {"libbaseRT.so": so, "libbaseRT.so.0": so})
 
+    def test_the_rocm_runtime_stays_out_of_the_wheel_and_npm_package(self) -> None:
+        # Over PyPI's file limit: there the engine uses the system's ROCm.
+        so = elf(["libamdhip64.so.7"], soname="libbaseRT.so.0")
+        run, dest = self.stage(
+            {
+                "libbaseRT.so.0.6.1": so,
+                "basert": elf([]),
+                "rocm/lib/libamdhip64.so.7": elf([]),
+                "rocm/lib/hipblaslt/library/gfx1151/k.co": b"kernels",
+                "rocm/licenses/README": b"licenses",
+            },
+            {"libbaseRT.so.0": "libbaseRT.so.0.6.1", "libbaseRT.so": "libbaseRT.so.0"},
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse((dest / "rocm").exists())
+        self.assertEqual(self.libs(dest), {"libbaseRT.so": so, "libbaseRT.so.0": so})
+
     def test_a_program_needing_a_dropped_name_is_refused(self) -> None:
         # The fully versioned name is dropped; a program that asks for it
         # would not start from a wheel.
@@ -752,8 +769,15 @@ class FormulaTests(unittest.TestCase):
         self.assertIn("depends_on arch: :arm64", self.block(rb, "on_macos"))
         self.assertNotIn("\n  depends_on arch:", rb)
         self.assertIn("AMD Strix", re.search(r'^  desc "(.*)"$', rb, re.M).group(1))
-        for gfx in ("gfx1151", "gfx1150"):
-            self.assertIn(f"sudo apt install amdrocm-blas10.0-{gfx}", rb)
+        # The x86-64 caveat: the bundle carries its ROCm runtime, so both Strix
+        # GPUs need the kernel driver and /dev/kfd, and no package of AMD's.
+        amd = " ".join(re.search(r"\n      else\n        <<~EOS\n(.*?)\n        EOS\n", rb, re.S).group(1).split())
+        for name, gfx in (("Strix Halo", "gfx1151"), ("Strix Point", "gfx1150")):
+            self.assertIn(f"{name} ({gfx})", amd)
+        self.assertIn("carries the ROCm 10 runtime", amd)
+        self.assertIn("needs only the amdgpu kernel driver, and access to /dev/kfd (the render group,", amd)
+        for old_advice in ("apt install", "amdrocm", "/opt/rocm"):
+            self.assertNotIn(old_advice, rb)
         self.assertIn("CUDA 13", rb)
 
     def test_without_the_rocm_bundle_it_stays_arm64_only(self) -> None:

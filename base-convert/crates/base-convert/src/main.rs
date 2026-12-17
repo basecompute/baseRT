@@ -162,6 +162,13 @@ struct ConvertArgs {
     #[arg(long)]
     synthetic: bool,
 
+    /// The header's `created` stamp, in unix seconds, instead of the time
+    /// of the run. Two runs on the same input with the same value write
+    /// identical files, so a bundle's digest does not depend on when it was
+    /// converted. Without it the header records the current time.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    pub(crate) created: Option<u64>,
+
     /// Embed this converted Gemma 4 MTP head (a `gemma4-mtp` sidecar:
     /// `basert convert google/gemma-4-<size>-it-assistant`) in the bundle as
     /// its speculator head, as `basert add-speculator` does to an existing
@@ -774,6 +781,7 @@ fn main() -> Result<()> {
     // print their own banner (tools/basert_banner.h).
     // `--no-update` is any command's: taken out before the command sees it.
     let (argv, no_update) = selfupdate::strip_no_update(std::env::args_os().collect());
+    selfupdate::note_no_update(no_update);
     let raw_arg1 = argv.get(1).map(|a| a.to_string_lossy().into_owned());
     if raw_arg1.is_none()
         || matches!(
@@ -1155,7 +1163,7 @@ fn convert_gguf(
         arch: mapper.canonical_arch().to_string(),
         quant_scheme,
         min_hw: "apple_m1".to_string(),
-        created: chrono_now(),
+        created: header_created(ctx.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             format: "gguf".to_string(),
@@ -2463,7 +2471,7 @@ fn convert_whisper(
         // linears (per-tensor dtypes below stay authoritative).
         quant_scheme,
         min_hw: "apple_m1".to_string(),
-        created: chrono_now(),
+        created: header_created(ctx.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             format: "hf_safetensors".to_string(),
@@ -4969,7 +4977,7 @@ fn convert_generic(
         arch: canonical_arch.to_string(),
         quant_scheme,
         min_hw: "apple_m1".to_string(),
-        created: chrono_now(),
+        created: header_created(ctx.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             format: source_format.to_string(),
@@ -6975,6 +6983,12 @@ fn to_canonical_name(name: &str, arch: &str) -> Option<Canonical> {
     if arch == "glm_dsa" {
         return glm_hf_canonical(stripped).map(Canonical::Main);
     }
+    // Bienenelfe 1: its checkpoint names collide with the generic renames
+    // (`post_attn_norm` is its post-attention norm, `post_attention_layernorm`
+    // its pre-FFN norm), so it gets its own table.
+    if arch == base_arch::bienenelfe::CANONICAL_ARCH {
+        return base_arch::bienenelfe::hf_canonical(stripped).map(Canonical::Main);
+    }
 
     // HF native names → canonical.
     if stripped != name {
@@ -7269,7 +7283,7 @@ fn compute_sha256_streaming(path: &std::path::Path) -> Result<String> {
 /// pipeline without a real model checkpoint.
 fn convert_synthetic_with_ctx(output: &std::path::Path, ctx: &QuantContext) -> Result<()> {
     if ctx.profile.is_none() {
-        return convert_synthetic(output, ctx.target);
+        return convert_synthetic(output, ctx.target, ctx.created);
     }
     use base_format::{
         AlignmentConfig, BaseReader, BaseWriter, ComputeRegion, Header, HeaderFlags,
@@ -7291,7 +7305,7 @@ fn convert_synthetic_with_ctx(output: &std::path::Path, ctx: &QuantContext) -> R
         arch: "synthetic".to_string(),
         quant_scheme: bundle_scheme,
         min_hw: "apple_m1".to_string(),
-        created: chrono_now(),
+        created: header_created(ctx.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             format: "synthetic".to_string(),
@@ -7539,7 +7553,11 @@ fn convert_synthetic_with_ctx(output: &std::path::Path, ctx: &QuantContext) -> R
 
 /// bundle with synthetic weights, quantize per `--target`, write to
 /// disk, and verify it reads back.
-fn convert_synthetic(output: &std::path::Path, target: TargetScheme) -> Result<()> {
+fn convert_synthetic(
+    output: &std::path::Path,
+    target: TargetScheme,
+    created: Option<u64>,
+) -> Result<()> {
     use base_format::{
         AlignmentConfig, BaseReader, BaseWriter, ComputeRegion, Header, HeaderFlags,
         LayerDescriptor, LayerKind, LayerPrecision, ModelConfig, QuantScheme, SourceInfo,
@@ -7568,7 +7586,7 @@ fn convert_synthetic(output: &std::path::Path, target: TargetScheme) -> Result<(
         arch: "synthetic".to_string(),
         quant_scheme,
         min_hw: "apple_m1".to_string(),
-        created: chrono_now(),
+        created: header_created(created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             format: "synthetic".to_string(),
@@ -8179,6 +8197,9 @@ struct QuantContext {
     store: StorePolicy,
     /// `--activations`: the header's `activations`.
     activations: Option<serde_json::Value>,
+    /// `--created`: the header's `created` stamp (unix seconds); `None`
+    /// stamps the time of the run.
+    created: Option<u64>,
 }
 
 impl QuantContext {
@@ -8249,6 +8270,7 @@ impl QuantContext {
             imatrix: args.imatrix,
             store: StorePolicy::parse(&args.store)?,
             activations: parse_activations(args.activations.as_deref())?,
+            created: args.created,
         })
     }
 
@@ -9422,6 +9444,7 @@ fn cmd_awq_search(args: AwqSearchArgs) -> Result<()> {
         overlay: None,
         store: StorePolicy::default(),
         activations: None,
+        created: None,
     };
     let report = with_hf_mapped(&args.input, |src, provider, mapped, _sections| {
         let fp = hf_inventory_fingerprint(&src.hf);
@@ -9782,6 +9805,12 @@ fn cmd_inspect(args: InspectArgs) -> Result<()> {
         eprintln!("all checksums OK ({n} tensors incl. sub-bundles)");
     }
     Ok(())
+}
+
+/// A header's `created` stamp: the `--created` value when one was given
+/// (reproducible output), else the time of the run.
+pub(crate) fn header_created(fixed: Option<u64>) -> String {
+    fixed.map_or_else(chrono_now, |secs| secs.to_string())
 }
 
 /// Minimal "current timestamp" without pulling in chrono. ISO 8601 UTC.
@@ -11319,6 +11348,7 @@ mod moe_fold_tests {
             overlay: None,
             store: StorePolicy::default(),
             activations: None,
+            created: None,
         }
     }
 

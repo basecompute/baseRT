@@ -15,6 +15,7 @@ pub mod os;
 pub mod parts;
 pub mod registry;
 pub mod scan;
+pub mod update;
 
 pub use cache::{models_dir, HubSidecar};
 pub use registry::{ModelEntry, ModelRef, Registry, SourceKind};

@@ -382,6 +382,270 @@ pub(crate) fn fetch_tree(repo: &str, revision: &str) -> Result<Vec<TreeEntry>> {
     })
 }
 
+/// The commit that last changed a file, as the Hub's expanded listing names
+/// it: what an update notice says changed, and when.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileCommit {
+    pub id: String,
+    pub title: String,
+    /// As the Hub writes it (RFC 3339, UTC).
+    pub date: String,
+}
+
+/// One `.base` as a repo publishes it now: what an installed copy is compared
+/// against ([`crate::update`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedFile {
+    pub size: u64,
+    /// sha256 of the content; `None` for a file git stores inline.
+    pub sha256: Option<String>,
+    pub last_commit: Option<FileCommit>,
+    /// For a bundle published in parts (`<name>.base.part-NNN`): the sha256
+    /// of each part, in byte order. `size` and `sha256` are then the whole
+    /// file's, as the manifest beside the parts states them (the Hub has no
+    /// hash of the whole), and `last_commit` is the latest of the parts'.
+    pub parts_sha256: Option<Vec<String>>,
+}
+
+/// One part of a split bundle, as a listing names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedPart {
+    path: String,
+    sha256: Option<String>,
+    last_commit: Option<FileCommit>,
+}
+
+/// What an expanded listing holds under one `.base` name: the file itself,
+/// or the parts it is published in.
+#[derive(Debug, Default)]
+struct Listed {
+    whole: Option<PublishedFile>,
+    parts: std::collections::BTreeMap<u32, ListedPart>,
+    /// An index two files claim (`part-000` and `part-0000`).
+    doubled: Option<u32>,
+}
+
+impl Listed {
+    /// Take what one page of an expanded listing
+    /// (`/tree/<rev>/<dir>?expand=true`, which adds `lastCommit` to each
+    /// file) says of `path`.
+    fn add_page(&mut self, body: &str, path: &str) -> Result<()> {
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(body).context("parsing the tree listing")?;
+        let text =
+            |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        for e in &entries {
+            if e.get("type").and_then(|t| t.as_str()) != Some("file") {
+                continue;
+            }
+            let Some(p) = e.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let part = crate::parts::split_part_name(p)
+                .filter(|(name, _)| name == path)
+                .map(|(_, idx)| idx);
+            if p != path && part.is_none() {
+                continue;
+            }
+            let lfs = e.get("lfs").filter(|l| !l.is_null());
+            let sha256 = lfs.and_then(|l| text(l, "oid"));
+            let last_commit = e.get("lastCommit").filter(|c| !c.is_null()).and_then(|c| {
+                Some(FileCommit {
+                    id: text(c, "id")?,
+                    title: text(c, "title").unwrap_or_default(),
+                    date: text(c, "date").unwrap_or_default(),
+                })
+            });
+            match part {
+                Some(idx) => {
+                    let listed = ListedPart {
+                        path: p.to_string(),
+                        sha256,
+                        last_commit,
+                    };
+                    if self.parts.insert(idx, listed).is_some() {
+                        self.doubled = Some(idx);
+                    }
+                }
+                None => {
+                    self.whole = Some(PublishedFile {
+                        size: lfs
+                            .and_then(|l| l.get("size"))
+                            .or_else(|| e.get("size"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        sha256,
+                        last_commit,
+                        parts_sha256: None,
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The listed parts as the bundle `manifest` describes: the whole file's
+    /// size and hash from the manifest, once the listing agrees with it part
+    /// by part (names, count, and the Hub's own hash of each). An error when
+    /// they disagree: a publish under way, or a manifest left behind.
+    fn split(self, manifest: &crate::parts::Manifest) -> Result<PublishedFile> {
+        if let Some(idx) = self.doubled {
+            anyhow::bail!("part {idx:03} is listed twice");
+        }
+        if let Some((want, _)) = (0u32..)
+            .zip(self.parts.keys())
+            .find(|(want, have)| *have != want)
+        {
+            anyhow::bail!("the part set is missing part {want:03}");
+        }
+        let paths: Vec<String> = self.parts.values().map(|p| p.path.clone()).collect();
+        manifest.check_against(&paths)?;
+        for (listed, stated) in self.parts.values().zip(&manifest.parts) {
+            if let Some(have) = &listed.sha256 {
+                if !have.eq_ignore_ascii_case(&stated.sha256) {
+                    anyhow::bail!(
+                        "{} is {have} on the Hub but the manifest says {}",
+                        listed.path,
+                        stated.sha256
+                    );
+                }
+            }
+        }
+        Ok(PublishedFile {
+            size: manifest.size,
+            sha256: Some(manifest.sha256.to_ascii_lowercase()),
+            // RFC 3339 in UTC, as the Hub writes it, sorts as text
+            last_commit: self
+                .parts
+                .into_values()
+                .filter_map(|p| p.last_commit)
+                .max_by(|a, b| a.date.cmp(&b.date)),
+            parts_sha256: Some(
+                manifest
+                    .part_ids()
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect(),
+            ),
+        })
+    }
+}
+
+/// The entry for `path` itself in one page of an expanded listing.
+#[cfg(test)]
+pub(crate) fn parse_published(body: &str, path: &str) -> Result<Option<PublishedFile>> {
+    let mut listed = Listed::default();
+    listed.add_page(body, path)?;
+    Ok(listed.whole)
+}
+
+/// `a/b c.base` as URL path segments: `/a/b%20c.base`.
+fn encode_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| format!("/{}", encode_segment(seg)))
+        .collect()
+}
+
+/// `path` in `repo` at `revision` as published now, with the commit that last
+/// changed it: one expanded listing of its directory and, for a bundle
+/// published in parts, the manifest beside them. `timeout` bounds all of it
+/// together, every page and every body. `None` when the repo holds no such
+/// file, or holds parts of it a pull could not install now (no manifest, or
+/// one the listing disagrees with).
+pub fn published_file(
+    repo: &str,
+    revision: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Option<PublishedFile>> {
+    published_file_from(
+        &endpoint(),
+        resolve_token().as_deref(),
+        repo,
+        revision,
+        path,
+        timeout,
+    )
+}
+
+/// [`published_file`] asked of the Hub at `endpoint` (a mirror, or a test's
+/// [`MockHub`]), with `token` when the repo needs one.
+pub fn published_file_from(
+    endpoint: &str,
+    token: Option<&str>,
+    repo: &str,
+    revision: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Option<PublishedFile>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+    // One request inside what is left of `timeout`: connecting, the answer
+    // and reading its body all count, so a slow Hub cannot spend the budget
+    // once per page. `limit` caps the body.
+    let get =
+        |url: &str, limit: u64| -> std::result::Result<(Option<String>, String), ureq::Error> {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+            }
+            let mut req = agent.get(url).config().timeout_global(Some(left)).build();
+            if let Some(t) = token {
+                req = req.header("Authorization", &format!("Bearer {t}"));
+            }
+            let mut resp = req.call()?;
+            let next = resp
+                .headers()
+                .get("link")
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::scan::parse_next_link);
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_string()?;
+            Ok((next, body))
+        };
+
+    let dir = path
+        .rsplit_once('/')
+        .map_or(String::new(), |(d, _)| encode_path(d));
+    let rev = encode_segment(revision);
+    let url = format!("{endpoint}/api/models/{repo}/tree/{rev}{dir}?expand=true");
+    let mut listed = Listed::default();
+    collect_pages(Some(url), |u| {
+        let (next, body) =
+            get(u, LISTING_PAGE_LIMIT).with_context(|| format!("listing {repo}@{revision}"))?;
+        listed.add_page(&body, path)?;
+        // the file itself is all that was asked for: no page after it matters
+        let next = next.filter(|_| listed.whole.is_none());
+        Ok((Vec::<()>::new(), next))
+    })?;
+    if listed.whole.is_some() || listed.parts.is_empty() {
+        return Ok(listed.whole);
+    }
+    // Parts: the Hub hashes each, and only the manifest states the whole.
+    let mname = crate::parts::manifest_name(path);
+    let url = format!("{endpoint}/{repo}/resolve/{rev}{}", encode_path(&mname));
+    let body = match get(&url, crate::parts::MAX_MANIFEST_LEN) {
+        Ok((_, body)) => body,
+        // parts with no manifest are not a bundle a pull can install
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {repo}/{mname}@{revision}"));
+        }
+    };
+    let split = serde_json::from_str::<crate::parts::Manifest>(&body)
+        .map_err(anyhow::Error::from)
+        .and_then(|m| listed.split(&m));
+    // a manifest the listing disagrees with: a publish under way, nothing to pull yet
+    Ok(split.ok())
+}
+
+/// A page of an expanded listing is up to 1000 entries of a few hundred
+/// bytes; one claiming to be larger than this is not a listing.
+const LISTING_PAGE_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// Pages a listing may run to before it is treated as a misbehaving
 /// mirror rather than a big repo (a page is up to 1000 entries).
 const MAX_TREE_PAGES: usize = 100;
@@ -690,6 +954,82 @@ pub fn cleanup_staging(fetcher: &dyn Fetcher, repo: &str) {
     }
 }
 
+/// Test Hub: a loopback HTTP server answering GETs from a fixed table, each
+/// after its delay. What [`published_file_from`] is asked of in tests, here
+/// and in base-convert.
+pub struct MockHub {
+    /// `http://127.0.0.1:<port>`, the `endpoint` to ask.
+    pub endpoint: String,
+    served: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+/// One answer of a [`MockHub`].
+#[derive(Debug, Clone, Default)]
+pub struct MockAnswer {
+    pub delay: Duration,
+    pub body: String,
+    /// The request target of the next page, sent as `Link: <…>; rel="next"`.
+    pub next: Option<String>,
+}
+
+impl MockHub {
+    /// Serve `routes`: request target (path and query, as sent) to answer.
+    /// Any other target is a 404. Requests are answered concurrently; the
+    /// server lives until the test process ends.
+    pub fn serve(routes: Vec<(String, MockAnswer)>) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+        let routes: std::sync::Arc<HashMap<String, MockAnswer>> =
+            std::sync::Arc::new(routes.into_iter().collect());
+        let served = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, log) = (endpoint.clone(), served.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (routes, base, log) = (routes.clone(), base.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(&stream);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        line.clear();
+                    }
+                    let target = request.split(' ').nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push(target.clone());
+                    let answer = match routes.get(&target) {
+                        Some(a) => {
+                            std::thread::sleep(a.delay);
+                            let link = a.next.as_ref().map_or(String::new(), |n| {
+                                format!("Link: <{base}{n}>; rel=\"next\"\r\n")
+                            });
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n{link}\r\n{}",
+                                a.body.len(),
+                                a.body
+                            )
+                        }
+                        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    // a client that gave up is not an error here
+                    let _ = (&stream).write_all(answer.as_bytes());
+                });
+            }
+        });
+        Self { endpoint, served }
+    }
+
+    /// The request targets asked for so far, in order of arrival.
+    pub fn served(&self) -> Vec<String> {
+        self.served.lock().unwrap().clone()
+    }
+}
+
 /// Test fetcher that serves files from a local fixture directory laid out as
 /// `<root>/<repo>/<filename>` (repo slashes become nested dirs).
 pub struct MockFetcher {
@@ -733,6 +1073,85 @@ impl Fetcher for MockFetcher {
             }
         }
         Ok(out)
+    }
+}
+
+/// Fixtures the tests of this crate share: a [`MockHub`] publishing a bundle
+/// in parts.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// One file entry of an expanded listing, as the Hub writes it.
+    pub(crate) fn listed(path: &str, sha256: Option<&str>, size: u64, changed: &str) -> String {
+        let lfs = sha256.map_or(String::new(), |s| {
+            format!(r#""lfs":{{"oid":"{s}","size":{size},"pointerSize":136}},"#)
+        });
+        format!(
+            r#"{{"type":"file","oid":"0a0b","size":{size},"path":"{path}",{lfs}
+               "lastCommit":{{"id":"{id}","title":"published {changed}","date":"{changed}"}}}}"#,
+            id = "c".repeat(40)
+        )
+    }
+
+    /// The request target of the first listing page of `repo` at `revision`.
+    pub(crate) fn listing_target(repo: &str, revision: &str) -> String {
+        format!("/api/models/{repo}/tree/{revision}?expand=true")
+    }
+
+    /// A Hub publishing `file` at the root of `repo` on `revision` in two
+    /// parts of 40 and 24 bytes with the given hashes, and a manifest beside
+    /// them stating `whole` for the 64 bytes together.
+    pub(crate) fn split_hub(
+        repo: &str,
+        revision: &str,
+        file: &str,
+        whole: &str,
+        parts: [&str; 2],
+    ) -> MockHub {
+        let listing = format!(
+            "[{},{},{}]",
+            listed(
+                &format!("{file}.part-000"),
+                Some(parts[0]),
+                40,
+                "2026-12-01T00:00:00.000Z"
+            ),
+            listed(
+                &format!("{file}.part-001"),
+                Some(parts[1]),
+                24,
+                "2026-12-15T07:08:45.000Z"
+            ),
+            listed(
+                &format!("{file}.manifest.json"),
+                None,
+                300,
+                "2026-12-15T07:08:45.000Z"
+            ),
+        );
+        let manifest = format!(
+            r#"{{"size":64,"sha256":"{whole}","parts":[
+                {{"name":"{file}.part-000","size":40,"sha256":"{}"}},
+                {{"name":"{file}.part-001","size":24,"sha256":"{}"}}]}}"#,
+            parts[0], parts[1]
+        );
+        MockHub::serve(vec![
+            (
+                listing_target(repo, revision),
+                MockAnswer {
+                    body: listing,
+                    ..Default::default()
+                },
+            ),
+            (
+                format!("/{repo}/resolve/{revision}/{file}.manifest.json"),
+                MockAnswer {
+                    body: manifest,
+                    ..Default::default()
+                },
+            ),
+        ])
     }
 }
 
@@ -834,6 +1253,216 @@ mod tests {
         assert!(!got[0].xet);
         assert_eq!(got[1].size, 12);
         assert_eq!(got[1].lfs_sha256, None);
+    }
+
+    #[test]
+    fn an_expanded_listing_gives_a_files_hash_and_the_commit_that_changed_it() {
+        // The Hub's `tree/main?expand=true` answer for basecompute/Qwen4-35B-A3B-BaseQuant-V1
+        // on 2026-12-16, cut to two files.
+        let body = r#"[
+          {"type":"file","oid":"0942e2256174f4d5aa6b9d8b0a3e6ed4b7a5a2b1","size":45,"path":"config.json",
+           "lastCommit":{"id":"9938ebb8e111b7a9c0d1e2f3a4b5c6d7e8f90a1b","title":"Qwen4-35B-A3B BaseQuant V1 Medium: GGUF and baseRT bundle","date":"2026-12-08T06:39:09.000Z"}},
+          {"type":"file","oid":"3a0d1f2e","size":136,"path":"Qwen4-35B-A3B-BaseQuant-V1-Medium.base",
+           "lfs":{"oid":"9f4ea43f78add9459477da4ac7d81a1d3dbd6b6db931dad15477c148b26eaa5d","size":50203600896,"pointerSize":136},
+           "lastCommit":{"id":"0bc62d671d026f33aeed20e382b81c50b53ae9db","title":"MTP head updated to Qwen's 1207 MTP weights (Qwen/Qwen4-35B-A3B c93e56b); card describes the .base bundle","date":"2026-12-15T07:08:45.000Z"}}
+        ]"#;
+        let got = parse_published(body, "Qwen4-35B-A3B-BaseQuant-V1-Medium.base")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.size, 50203600896);
+        assert_eq!(
+            got.sha256.as_deref(),
+            Some("9f4ea43f78add9459477da4ac7d81a1d3dbd6b6db931dad15477c148b26eaa5d")
+        );
+        let c = got.last_commit.unwrap();
+        assert_eq!(c.id, "0bc62d671d026f33aeed20e382b81c50b53ae9db");
+        assert!(c.title.starts_with("MTP head updated"));
+        assert_eq!(c.date, "2026-12-15T07:08:45.000Z");
+        // a file git stores inline has no content hash; a missing one is none
+        let cfg = parse_published(body, "config.json").unwrap().unwrap();
+        assert_eq!((cfg.size, cfg.sha256), (45, None));
+        assert_eq!(parse_published(body, "nope.base").unwrap(), None);
+    }
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const W: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn ask(hub: &MockHub, revision: &str, path: &str, ms: u64) -> Result<Option<PublishedFile>> {
+        published_file_from(
+            &hub.endpoint,
+            None,
+            "review/Demo",
+            revision,
+            path,
+            Duration::from_millis(ms),
+        )
+    }
+
+    /// A bundle past the Hub's file cap is published as parts and a manifest,
+    /// with no file under its own name: its size and hash are the whole
+    /// file's, from the manifest, once the listing agrees with it.
+    #[test]
+    fn a_bundle_published_in_parts_is_read_through_its_manifest() {
+        let hub = testing::split_hub("review/Demo", "dev", "Demo-Medium.base", W, [A, B]);
+        let got = ask(&hub, "dev", "Demo-Medium.base", 10_000)
+            .unwrap()
+            .expect("the split bundle");
+        assert_eq!((got.size, got.sha256.as_deref()), (64, Some(W)));
+        assert_eq!(got.parts_sha256, Some(vec![A.to_string(), B.to_string()]));
+        // the commit that last changed any part
+        assert_eq!(got.last_commit.unwrap().date, "2026-12-15T07:08:45.000Z");
+        assert_eq!(
+            hub.served(),
+            [
+                testing::listing_target("review/Demo", "dev"),
+                "/review/Demo/resolve/dev/Demo-Medium.base.manifest.json".to_string()
+            ]
+        );
+        // another name in the same repo is still no file
+        assert_eq!(ask(&hub, "dev", "Other.base", 10_000).unwrap(), None);
+    }
+
+    #[test]
+    fn parts_a_pull_could_not_install_are_no_published_file() {
+        let part = |i: u32, sha: &str| {
+            testing::listed(
+                &format!("m.base.part-{i:03}"),
+                Some(sha),
+                if i == 0 { 40 } else { 24 },
+                "2026-12-15T07:08:45.000Z",
+            )
+        };
+        let manifest = |p0: &str, p1: &str| {
+            serde_json::from_str::<crate::parts::Manifest>(&format!(
+                r#"{{"size":64,"sha256":"{W}","parts":[
+                    {{"name":"m.base.part-000","size":40,"sha256":"{p0}"}},
+                    {{"name":"m.base.part-001","size":24,"sha256":"{p1}"}}]}}"#
+            ))
+            .unwrap()
+        };
+        let listed = |entries: &[String]| {
+            let mut l = Listed::default();
+            l.add_page(&format!("[{}]", entries.join(",")), "m.base")
+                .unwrap();
+            l
+        };
+        // the listing and the manifest agree
+        let ok = listed(&[part(0, A), part(1, B)])
+            .split(&manifest(A, B))
+            .unwrap();
+        assert_eq!(ok.sha256.as_deref(), Some(W));
+        // the Hub's hash of a part is not the manifest's: a publish under way
+        let err = listed(&[part(0, A), part(1, A)])
+            .split(&manifest(A, B))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("m.base.part-001") && err.contains("manifest says"),
+            "{err}"
+        );
+        // a part is missing, or one more is listed than the manifest states
+        let err = listed(&[part(1, B)]).split(&manifest(A, B)).unwrap_err();
+        assert!(err.to_string().contains("missing part 000"), "{err}");
+        assert!(listed(&[part(0, A)]).split(&manifest(A, B)).is_err());
+        // two spellings of one index
+        let twice = listed(&[
+            part(0, A),
+            testing::listed("m.base.part-0000", Some(A), 40, "2026-12-15T07:08:45.000Z"),
+            part(1, B),
+        ]);
+        assert!(twice.split(&manifest(A, B)).is_err());
+        // parts of another bundle are not this one's
+        assert!(listed(&[testing::listed(
+            "other.base.part-000",
+            Some(A),
+            40,
+            "2026-12-15T07:08:45.000Z"
+        )])
+        .parts
+        .is_empty());
+
+        // asked of a Hub: parts with no manifest, and parts the manifest
+        // disagrees with, answer "no such file" rather than an error
+        let listing = |entries: &[String]| MockAnswer {
+            body: format!("[{}]", entries.join(",")),
+            ..Default::default()
+        };
+        let target = testing::listing_target("review/Demo", "main");
+        let bare = MockHub::serve(vec![(target.clone(), listing(&[part(0, A), part(1, B)]))]);
+        assert_eq!(ask(&bare, "main", "m.base", 10_000).unwrap(), None);
+        let stale = MockHub::serve(vec![
+            (target, listing(&[part(0, A), part(1, A)])),
+            (
+                "/review/Demo/resolve/main/m.base.manifest.json".to_string(),
+                MockAnswer {
+                    body: serde_json::to_string(&manifest(A, B)).unwrap(),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert_eq!(ask(&stale, "main", "m.base", 10_000).unwrap(), None);
+    }
+
+    /// Three pages, 300 ms each, the file on the third.
+    fn slow_pages() -> MockHub {
+        let target = |cursor: usize| match cursor {
+            0 => testing::listing_target("review/Demo", "main"),
+            n => format!("/api/models/review/Demo/tree/main?expand=true&cursor={n}"),
+        };
+        let page = |cursor: usize, entry: String, next: Option<usize>| {
+            (
+                target(cursor),
+                MockAnswer {
+                    delay: Duration::from_millis(300),
+                    body: format!("[{entry}]"),
+                    next: next.map(target),
+                },
+            )
+        };
+        let at = "2026-12-15T07:08:45.000Z";
+        MockHub::serve(vec![
+            page(0, testing::listed("a.base", Some(A), 1, at), Some(1)),
+            page(1, testing::listed("b.base", Some(B), 2, at), Some(2)),
+            page(2, testing::listed("m.base", Some(W), 3, at), None),
+        ])
+    }
+
+    /// The timeout is for the lookup, not for each page of it: every request
+    /// gets what is left, and a lookup out of time stops asking.
+    #[test]
+    fn a_lookup_in_pages_has_one_deadline() {
+        // enough for all three pages
+        let hub = slow_pages();
+        let got = ask(&hub, "main", "m.base", 10_000).unwrap().unwrap();
+        assert_eq!(got.sha256.as_deref(), Some(W));
+        assert_eq!(hub.served().len(), 3);
+        // a file on the first page ends the lookup there
+        let hub = slow_pages();
+        assert!(ask(&hub, "main", "a.base", 10_000).unwrap().is_some());
+        assert_eq!(hub.served().len(), 1);
+
+        // 700 ms: two pages fit, the third is cut off at the deadline. Each
+        // page alone answers well inside 700 ms, so a timeout per request
+        // would let all three through, in 900 ms.
+        let hub = slow_pages();
+        let started = std::time::Instant::now();
+        let err = ask(&hub, "main", "m.base", 700).unwrap_err();
+        let took = started.elapsed();
+        assert!(
+            format!("{err:#}").contains("listing review/Demo@main"),
+            "{err:#}"
+        );
+        // (the upper bound is loose for a busy machine; that it is an error
+        // at all is what a timeout per request would fail)
+        assert!(
+            took >= Duration::from_millis(600) && took < Duration::from_millis(2500),
+            "{took:?}"
+        );
+        // out of time before a request: it is not made
+        let hub = slow_pages();
+        assert!(ask(&hub, "main", "m.base", 0).is_err());
+        assert!(hub.served().is_empty());
     }
 
     /// Fetcher that owns an hf-hub-style staging tree:
