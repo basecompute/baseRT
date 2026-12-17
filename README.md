@@ -83,7 +83,7 @@ curl -LsSf https://basecompute.co/install.sh | sh
 ```
 
 On Windows with an AMD Strix GPU (from 0.6.0), in PowerShell:
-`irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex`
+`irm https://basecompute.co/install.ps1 | iex`
 ([details](docs/getting-started/installation.md#windows-from-060)).
 
 This installs the prebuilt engine for your platform and the `basert` CLI to
