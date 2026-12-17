@@ -7,6 +7,7 @@
 //! consistently regardless of source format.
 
 pub mod bert;
+pub mod bienenelfe;
 pub mod decl;
 pub mod dflash;
 pub mod gemma;
@@ -307,6 +308,7 @@ pub fn declaring_mapper(canonical_arch: &str) -> Option<&'static dyn HfMapper> {
         "muse_glimmer" => &muse_glimmer::MuseGlimmerHfMapper,
         "gpt_oss" => &gpt_oss::GptOssHfMapper,
         "inkling2_loop" => &inkling2::Inkling2LoopHfMapper,
+        "bienenelfe1" => &bienenelfe::Bienenelfe1HfMapper,
         "nomic-bert" => &bert::NomicBertHfMapper,
         "whisper" => &whisper::WhisperHfMapper,
         "dflash" => &dflash::DflashHfMapper,
@@ -407,6 +409,8 @@ pub fn hf_mapper_for_model_type(model_type: &str) -> Option<&'static dyn HfMappe
         // (`Inkling2LoopForConditionalGeneration`) with the text tower under
         // `text_config.model_type = inkling2_loop_text`.
         "inkling2_loop" | "inkling2_loop_text" => Some(&inkling2::Inkling2LoopHfMapper),
+        // Bienenelfe 1 (Aleph Alpha): sandwich-norm MoE, sliding / global NoPE.
+        "bienenelfe1" => Some(&bienenelfe::Bienenelfe1HfMapper),
         _ => None,
     }
 }
@@ -447,6 +451,7 @@ pub const SUPPORTED_HF_MODEL_TYPES: &[&str] = &[
     "gpt_oss",
     "inkling2_loop",
     "inkling2_loop_text",
+    "bienenelfe1",
 ];
 
 pub trait GgufMapper: Sync {

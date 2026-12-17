@@ -328,7 +328,7 @@ pub(crate) fn convert_gpt_oss(
         // per-tensor dtypes stay authoritative — experts remain mxfp4).
         quant_scheme: dense.as_ref().map_or(QuantScheme::Mxfp4, |(_, _, s)| *s),
         min_hw: "apple_m1".to_string(),
-        created: crate::chrono_now(),
+        created: crate::header_created(ctx.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: SourceInfo {
             // A safetensors checkpoint directory that the MLX reference loads

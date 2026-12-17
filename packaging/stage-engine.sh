@@ -27,6 +27,13 @@ installed_by=${3:-}
 mkdir -p "$dest"
 tar -xzf "$bundle" -C "$dest"
 rm -rf "$dest/include"
+# The Linux ROCm bundle carries the ROCm runtime it was linked against in
+# rocm/ (some 600 MB unpacked: .github/scripts/bundle_rocm_runtime.py), for
+# install.sh, Homebrew and superfluid. As a wheel that is over PyPI's 100 MB
+# file limit, so the wheel and the npm package go without it: there the engine
+# finds AMD's ROCm 10 in /opt/rocm/core-10.0, its RUNPATH's second entry, as
+# before 0.6.1.
+rm -rf "$dest/rocm"
 
 # A Windows bundle has one engine library, baseRT.dll, and no links to
 # collapse: check that every DLL of ours a file imports is here, and that the

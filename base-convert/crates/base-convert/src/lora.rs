@@ -50,6 +50,11 @@ pub struct ConvertLoraArgs {
     /// delta scratch is sized for (prefill chunks must fit).
     #[arg(long, default_value_t = 4096)]
     pub max_seq: u32,
+    /// The header's `created` stamp, in unix seconds, instead of the time
+    /// of the run. Two runs on the same adapter with the same value write
+    /// identical files. Without it the header records the current time.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    pub created: Option<u64>,
 }
 
 /// One projection's A/B pair in f32 (row-major).
@@ -362,7 +367,7 @@ pub fn cmd_convert_lora(args: ConvertLoraArgs) -> Result<()> {
         arch: "lora-adapter".to_string(),
         quant_scheme: base_format::QuantScheme::F16,
         min_hw: "apple_m1".to_string(),
-        created: crate::chrono_now(),
+        created: crate::header_created(args.created),
         base_rt_version: env!("CARGO_PKG_VERSION").to_string(),
         source: base_format::SourceInfo {
             format: "peft_safetensors".to_string(),

@@ -16,8 +16,10 @@ use base_hub::registry::{
     CatalogRegistry, MergedRegistry, ModelEntry, ModelRef, Registry, SourceKind,
 };
 use base_hub::scan::{size_name, size_tag, SIZE_NAMES};
+use base_hub::update::{self, Update};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 // Only generic, arch-agnostic profiles ship in the (public) binary. Tuned
 // per-arch profiles are intentionally NOT bundled — tuned quality reaches
@@ -691,7 +693,9 @@ fn resolve_hub_model(
 
     if let Some(v) = variant {
         if let Some(p) = installed_best_variant(&reg, id, v) {
-            return serve_ready(&reg, id, p, mtp);
+            let p = serve_ready(&reg, id, p, mtp)?;
+            say_update_at_start(&reg, id, &p, offline);
+            return Ok(p);
         }
         if offline {
             return Err(refuse());
@@ -700,7 +704,9 @@ fn resolve_hub_model(
     }
 
     if let Some(p) = installed_single_path(&reg, id)? {
-        return serve_ready(&reg, id, p, mtp);
+        let p = serve_ready(&reg, id, p, mtp)?;
+        say_update_at_start(&reg, id, &p, offline);
+        return Ok(p);
     }
     if offline {
         return Err(refuse());
@@ -1231,18 +1237,185 @@ enum VariantSource {
     Quant(TargetScheme),
 }
 
+/// How long a pull waits for the Hub to say whether an installed file is
+/// still the one it publishes.
+const PULL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// The same at a runtime start, which it stands in front of.
+const START_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// A runtime start looks for a newer file of an install, and says it found
+/// one, at most this often (seconds).
+const START_EVERY: u64 = 24 * 60 * 60;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `HF_HUB_OFFLINE` set (and not `0`): nothing asks the Hub.
+fn hub_offline() -> bool {
+    std::env::var_os("HF_HUB_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether this run asks a model's source for a newer file: not under
+/// `--no-update`, `BASERT_NO_UPDATE`, `BASERT_NO_UPDATE_CHECK` or
+/// `HF_HUB_OFFLINE`.
+fn update_checks_on() -> bool {
+    !crate::selfupdate::looks_off() && !hub_offline()
+}
+
+/// The Hub, asked for one file as published now ([`update::Lookup`]).
+fn hub_lookup(
+    timeout: Duration,
+) -> impl Fn(&str, &str, &str) -> Result<Option<fetch::PublishedFile>> {
+    move |repo, revision, path| fetch::published_file(repo, revision, path, timeout)
+}
+
+/// A commit title from the Hub as one terminal line: no control characters
+/// (it is someone else's text), at most 100 characters.
+fn one_line(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(100) {
+        Some((cut, _)) => format!("{}…", &flat[..cut]),
+        None => flat,
+    }
+}
+
+/// `word` as one shell word: as it is when plain, else single-quoted.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-+=@:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The pull that takes the newer file `u` in place of the installed one. A
+/// file taken from a branch other than the default is pulled from that
+/// branch again: without `--revision` the same name on the default branch
+/// would replace it.
+fn update_command(id: &str, variant: &str, u: &Update) -> String {
+    let revision = u
+        .revision
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" --revision {}", shell_word(r)));
+    format!("basert pull {id}:{variant}{revision} --force")
+}
+
+/// What is said of a newer file: where it is published, its size and, from
+/// the Hub, when and why it changed; then the command that takes it.
+fn update_lines(id: &str, variant: &str, u: &Update) -> [String; 2] {
+    let size = u
+        .size_bytes
+        .map_or_else(String::new, |b| format!(" ({})", human_size(b)));
+    let first = match &u.commit {
+        // the row's word alone: the Hub was not asked, or did not answer
+        _ if u.unconfirmed => format!(
+            "the catalog lists a newer {}{size} (not confirmed with Hugging Face)",
+            u.file
+        ),
+        Some(c) => {
+            let date = c.date.get(..10).unwrap_or(&c.date);
+            let title = one_line(&c.title);
+            let why = if title.is_empty() {
+                String::new()
+            } else {
+                format!(": {title}")
+            };
+            format!(
+                "Hugging Face has a newer {}{size}, changed {date}{why}",
+                u.file
+            )
+        }
+        None => format!("Hugging Face has a newer {}{size}", u.file),
+    };
+    [
+        first,
+        format!(
+            "`{}` downloads it in place of this copy; {}=1 turns this check off",
+            update_command(id, variant, u),
+            crate::selfupdate::NO_CHECK_ENV
+        ),
+    ]
+}
+
+/// What a pull says of a variant installed already: that it is, and whether
+/// its source publishes a newer file now (asked through `lookup`; with none,
+/// nothing is asked).
+fn installed_message(
+    reg: &MergedRegistry,
+    id: &str,
+    variant: &str,
+    path: &Path,
+    lookup: Option<update::Lookup>,
+) -> String {
+    let newer = lookup
+        .and_then(|l| update::check(&reg.catalog, path, unix_now(), None, l))
+        .and_then(|c| c.update);
+    match newer {
+        Some(u) => {
+            let [a, b] = update_lines(id, variant, &u);
+            format!(
+                "{id} [{variant}] already installed: {}\n  {a}\n  {b}",
+                path.display()
+            )
+        }
+        None => format!(
+            "{id} [{variant}] already installed: {}\n  (use --force to re-pull)",
+            path.display()
+        ),
+    }
+}
+
 /// What a pull says of a variant installed already.
-fn say_installed(id: &str, variant: &str, path: &Path, dry_run: bool) {
+fn say_installed(reg: &MergedRegistry, id: &str, variant: &str, path: &Path, dry_run: bool) {
     if dry_run {
         println!(
             "plan: {id} [{variant}] already installed at {}",
             path.display()
         );
-    } else {
-        eprintln!(
-            "{id} [{variant}] already installed: {}\n  (use --force to re-pull)",
-            path.display()
-        );
+        return;
+    }
+    let lookup = hub_lookup(PULL_LOOKUP_TIMEOUT);
+    let lookup: Option<update::Lookup> = update_checks_on().then_some(&lookup);
+    eprintln!("{}", installed_message(reg, id, variant, path, lookup));
+}
+
+/// What a runtime start says of the installed file at `path`: that its
+/// source publishes a newer one, at most once a day, from a look made at
+/// most once a day.
+fn start_notice(
+    reg: &MergedRegistry,
+    id: &str,
+    path: &Path,
+    now: u64,
+    lookup: update::Lookup,
+) -> Option<String> {
+    let c = update::check(&reg.catalog, path, now, Some(START_EVERY), lookup)?;
+    let u = c.update.as_ref()?;
+    if c.notified_at <= now && now - c.notified_at < START_EVERY {
+        return None;
+    }
+    let variant = path.parent()?.file_name()?.to_str()?;
+    let [a, b] = update_lines(id, variant, u);
+    update::mark_notified(&reg.catalog, path, now);
+    Some(format!("{id} [{variant}]: {a}\n  {b}"))
+}
+
+/// [`start_notice`] on the terminal, for a start that may ask the network.
+fn say_update_at_start(reg: &MergedRegistry, id: &str, path: &Path, offline: bool) {
+    use std::io::IsTerminal;
+    if offline || !update_checks_on() || !std::io::stderr().is_terminal() {
+        return;
+    }
+    let lookup = hub_lookup(START_LOOKUP_TIMEOUT);
+    if let Some(line) = start_notice(reg, id, path, unix_now(), &lookup) {
+        eprintln!("{line}");
     }
 }
 
@@ -1278,7 +1451,7 @@ fn pull_variant(
     }
     if !args.force {
         if let Some(path) = reg.local.installed_path(id, variant) {
-            say_installed(id, variant, &path, args.dry_run);
+            say_installed(reg, id, variant, &path, args.dry_run);
             return Ok(());
         }
     }
@@ -1316,7 +1489,7 @@ fn pull_catalog_row(
     };
     if !args.force {
         if let Some(path) = reg.local.installed_path(id, variant) {
-            say_installed(id, variant, &path, args.dry_run);
+            say_installed(reg, id, variant, &path, args.dry_run);
             return Ok(());
         }
     }
@@ -1558,10 +1731,7 @@ fn pull_id(reg: &MergedRegistry, args: &PullArgs, fetcher: &dyn Fetcher) -> Resu
 
     match &r {
         ModelRef::Local { id, variant, path } => {
-            eprintln!(
-                "{id} [{variant}] already installed: {}\n  (use --force to re-pull)",
-                path.display()
-            );
+            say_installed(reg, id, variant, path, false);
             Ok(())
         }
         // The catalog advertises one quant per id (the recommended default).
@@ -1842,10 +2012,7 @@ fn pull_named_file(
             s.file = Some(artifact.name.clone());
             cache::write_sidecar(&vdir, &s)?;
         }
-        eprintln!(
-            "{id} [{variant}] already installed: {}\n  (use --force to re-pull)",
-            path.display()
-        );
+        say_installed(reg, &id, &variant, &path, false);
         return Ok(());
     }
     if args.dry_run {
@@ -2266,6 +2433,7 @@ fn pull_and_convert(
         calib_tokens: 512,
         awq_mode: AwqMode::Full,
         synthetic: false,
+        created: None,
         profile: profile_path,
         awq_profile: None,
         awq_search_rows: 0,
@@ -2574,6 +2742,7 @@ fn print_table(rows: &[ModelEntry]) {
         None => dash.clone(),
     };
     let status = |r: &ModelEntry| match r.source_kind {
+        SourceKind::Local if r.update.is_some() => "installed (update)".to_string(),
         SourceKind::Local => "installed".to_string(),
         SourceKind::Catalog => "available".to_string(),
         SourceKind::HuggingFace => "remote".to_string(),
@@ -2603,6 +2772,36 @@ fn print_table(rows: &[ModelEntry]) {
             status(r),
         );
     }
+    if let Some(footer) = list_footer(rows) {
+        println!("\n{footer}");
+    }
+}
+
+/// What `basert list` adds under the table for installs whose source
+/// publishes a newer file: the command for each.
+fn list_footer(rows: &[ModelEntry]) -> Option<String> {
+    let behind: Vec<&ModelEntry> = rows.iter().filter(|r| r.update.is_some()).collect();
+    if behind.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "A newer file is published for {} of these; pull it again with:",
+        if behind.len() == 1 {
+            "one".to_string()
+        } else {
+            behind.len().to_string()
+        }
+    );
+    for r in behind {
+        if let Some(u) = &r.update {
+            // the command alone on its line, so the line can be pasted as it is
+            out.push_str(&format!("\n  {}", update_command(&r.id, &r.variant, u)));
+            if u.unconfirmed {
+                out.push_str("\n    (listed by the catalog; not confirmed with Hugging Face)");
+            }
+        }
+    }
+    Some(out)
 }
 
 fn human_size(bytes: u64) -> String {
@@ -5545,5 +5744,464 @@ mod tests {
         let again: Vec<String> = marked.iter().map(|t| format!("{t} again")).collect();
         assert_eq!(run(default(&[&model]), true), again);
         assert_eq!(run(args(&[&model, "--speculate", "auto"]), true), again);
+    }
+
+    const OLD_SHA: &str = "8511219804189a29f49778cd39875a7342fdcf1fd2f06e8b88f12ee2bc646c93";
+    const NEW_SHA: &str = "9f4ea43f78add9459477da4ac7d81a1d3dbd6b6db931dad15477c148b26eaa5d";
+    const BASEQUANT: &str = "basecompute/Qwen4-35B-A3B-BaseQuant-V1";
+    const MEDIUM: &str = "Qwen4-35B-A3B-BaseQuant-V1-Medium.base";
+
+    /// The Medium file of a release in sizes, installed the way a plain pull
+    /// of the repo installs it (`--file`, no catalog row), with `sha`.
+    fn medium_install(root: &Path, sha: &str) -> PathBuf {
+        let variant = named_variant(MEDIUM);
+        let vdir = cache::variant_dir(root, BASEQUANT, &variant).unwrap();
+        std::fs::create_dir_all(&vdir).unwrap();
+        let path = cache::base_artifact_path(&vdir);
+        std::fs::write(&path, b"BASE").unwrap();
+        write_sidecar_for(
+            &vdir,
+            BASEQUANT,
+            "huggingface",
+            BASEQUANT,
+            None,
+            "main",
+            &variant,
+            None,
+            Some(sha.to_string()),
+            Some(MEDIUM),
+        )
+        .unwrap();
+        path
+    }
+
+    /// The Hub's answer for the Medium file after the head was updated.
+    fn medium_published(sha: &str) -> fetch::PublishedFile {
+        fetch::PublishedFile {
+            size: 50_203_600_896,
+            sha256: Some(sha.to_string()),
+            last_commit: Some(fetch::FileCommit {
+                id: "0bc62d671d026f33aeed20e382b81c50b53ae9db".into(),
+                // someone else's text: a line break and an escape sequence in it
+                title: "MTP head updated to Qwen's 1207 MTP weights\n(Qwen/Qwen4-35B-A3B c93e56b)\u{1b}[31m"
+                    .into(),
+                date: "2026-12-15T07:08:45.000Z".into(),
+            }),
+            parts_sha256: None,
+        }
+    }
+
+    #[test]
+    fn a_pull_of_an_installed_file_names_the_newer_one_and_the_command_that_takes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let path = medium_install(&root, OLD_SHA);
+        let reg = MergedRegistry::new(root.clone(), catalog(""));
+        let variant = named_variant(MEDIUM);
+
+        let newer: update::Lookup = &|repo, rev, f| {
+            assert_eq!((repo, rev, f), (BASEQUANT, "main", MEDIUM));
+            Ok(Some(medium_published(NEW_SHA)))
+        };
+        let said = installed_message(&reg, BASEQUANT, &variant, &path, Some(newer));
+        assert!(
+            said.contains(&format!(
+                "Hugging Face has a newer {MEDIUM} (46.8 GB), changed 2026-12-15: MTP head updated \
+                 to Qwen's 1207 MTP weights (Qwen/Qwen4-35B-A3B c93e56b) [31m"
+            )),
+            "{said}"
+        );
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert!(
+            said.contains(&format!("`basert pull {BASEQUANT}:{variant} --force`")),
+            "{said}"
+        );
+        assert!(said.contains("BASERT_NO_UPDATE_CHECK=1"), "{said}");
+        assert!(!said.contains("use --force to re-pull"), "{said}");
+        // what the pull found is kept, so `list` shows it with no request
+        let rows = reg.list(false).unwrap();
+        assert_eq!(rows[0].update.as_ref().unwrap().sha256, NEW_SHA);
+        let footer = list_footer(&rows).unwrap();
+        assert!(
+            footer.contains(&format!("basert pull {BASEQUANT}:{variant} --force")),
+            "{footer}"
+        );
+
+        // the same bytes at the source, or nothing asked: the plain line
+        let same: update::Lookup = &|_, _, _| Ok(Some(medium_published(OLD_SHA)));
+        let said = installed_message(&reg, BASEQUANT, &variant, &path, Some(same));
+        assert!(said.ends_with("(use --force to re-pull)"), "{said}");
+        assert_eq!(list_footer(&reg.list(false).unwrap()), None);
+        let said = installed_message(&reg, BASEQUANT, &variant, &path, None);
+        assert!(said.ends_with("(use --force to re-pull)"), "{said}");
+    }
+
+    #[test]
+    fn a_start_says_a_newer_file_once_a_day_and_not_after_it_is_pulled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let path = medium_install(&root, OLD_SHA);
+        let reg = MergedRegistry::new(root.clone(), catalog(""));
+        let variant = named_variant(MEDIUM);
+        let asked = std::cell::Cell::new(0);
+        let hub: update::Lookup = &|_, _, _| {
+            asked.set(asked.get() + 1);
+            Ok(Some(medium_published(NEW_SHA)))
+        };
+        let t0 = 1_800_000_000;
+        let said = start_notice(&reg, BASEQUANT, &path, t0, hub).expect("said");
+        assert!(
+            said.starts_with(&format!(
+                "{BASEQUANT} [{variant}]: Hugging Face has a newer {MEDIUM}"
+            )),
+            "{said}"
+        );
+        assert_eq!(asked.get(), 1);
+        // the same day: neither asked nor said again
+        assert_eq!(start_notice(&reg, BASEQUANT, &path, t0 + 3600, hub), None);
+        assert_eq!(asked.get(), 1);
+        // the next day: asked, and said again
+        assert!(start_notice(&reg, BASEQUANT, &path, t0 + START_EVERY, hub).is_some());
+        assert_eq!(asked.get(), 2);
+
+        // pulled again: the new bytes are what the Hub publishes, nothing to say
+        let fresh = medium_install(&root, NEW_SHA);
+        assert_eq!(fresh, path);
+        assert_eq!(
+            start_notice(&reg, BASEQUANT, &path, t0 + 3 * START_EVERY, hub),
+            None
+        );
+        assert_eq!(asked.get(), 3);
+        assert_eq!(reg.list(false).unwrap()[0].update, None);
+    }
+
+    #[test]
+    fn a_catalog_install_is_told_of_its_rows_newer_file_without_the_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let id = "basecompute/Qwen4-35B-A3B";
+        let vdir = cache::variant_dir(&root, id, "default-q4").unwrap();
+        std::fs::create_dir_all(&vdir).unwrap();
+        let path = cache::base_artifact_path(&vdir);
+        std::fs::write(&path, b"BASE").unwrap();
+        write_sidecar_for(
+            &vdir,
+            id,
+            "catalog",
+            id,
+            None,
+            "main",
+            "default-q4",
+            None,
+            Some(OLD_SHA.into()),
+            Some("Qwen4-35B-A3B-Q4mix.base"),
+        )
+        .unwrap();
+        let reg = MergedRegistry::new(
+            root.clone(),
+            catalog(&format!(
+                r#"{{"id":"{id}","hf_repo":"{id}","file":"Qwen4-35B-A3B-Q4mix.base","quant":"default-q4","size":34920851456,"sha256":"{NEW_SHA}"}}"#
+            )),
+        );
+        // `list` reads the catalog, no request
+        let rows = reg.list(false).unwrap();
+        assert_eq!(rows[0].update.as_ref().unwrap().sha256, NEW_SHA);
+        // a pull whose request to the Hub fails still says what the catalog lists
+        let down: update::Lookup = &|_, _, _| bail!("offline");
+        let said = installed_message(&reg, id, "default-q4", &path, Some(down));
+        assert!(
+            said.contains(
+                "the catalog lists a newer Qwen4-35B-A3B-Q4mix.base (32.5 GB) \
+                 (not confirmed with Hugging Face)"
+            ),
+            "{said}"
+        );
+        // `list`, with no look kept or with that failed one, says the same of its command
+        let footer = list_footer(&reg.list(false).unwrap()).unwrap();
+        assert!(
+            footer.ends_with(&format!(
+                "\n  basert pull {id}:default-q4 --force\n    \
+                 (listed by the catalog; not confirmed with Hugging Face)"
+            )),
+            "{footer}"
+        );
+        // every line that holds a command holds nothing else: it runs as pasted
+        for line in footer.lines().filter(|l| l.contains("basert pull")) {
+            assert!(
+                line.trim_start().starts_with("basert pull ") && line.ends_with(" --force"),
+                "{line}"
+            );
+        }
+        // once the Hub answers with the row's file, it is Hugging Face's word
+        let hub: update::Lookup = &|_, _, _| Ok(Some(medium_published(NEW_SHA)));
+        let said = installed_message(&reg, id, "default-q4", &path, Some(hub));
+        assert!(
+            said.contains("Hugging Face has a newer Qwen4-35B-A3B-Q4mix.base"),
+            "{said}"
+        );
+        assert!(!said.contains("not confirmed"), "{said}");
+        let footer = list_footer(&reg.list(false).unwrap()).unwrap();
+        assert!(!footer.contains("not confirmed"), "{footer}");
+        assert!(
+            said.contains(&format!("`basert pull {id}:default-q4 --force`")),
+            "{said}"
+        );
+
+        // The catalog now lists the variant for another backend only: the
+        // pull the notice names would be refused ("this client runs …"), so
+        // there is no notice, kept or new, from `list` or from a pull.
+        let here = CatalogRegistry::client_backend();
+        let there = if here == "cuda" { "metal" } else { "cuda" };
+        let reg = MergedRegistry::new(
+            root.clone(),
+            catalog(&format!(
+                r#"{{"id":"{id}","hf_repo":"{id}","file":"Qwen4-35B-A3B-Q4mix.base","quant":"default-q4","size":34920851456,"sha256":"{NEW_SHA}","backend":"{there}"}}"#
+            )),
+        );
+        let rows = reg.list(false).unwrap();
+        let installed = rows.iter().find(|r| r.path.is_some()).expect("the install");
+        assert_eq!(installed.update, None);
+        assert_eq!(list_footer(&rows), None);
+        let never: update::Lookup = &|_, _, _| panic!("looked up");
+        let said = installed_message(&reg, id, "default-q4", &path, Some(never));
+        assert!(said.ends_with("(use --force to re-pull)"), "{said}");
+    }
+
+    /// A repo with one `.base` under the same name on every branch, which
+    /// records the branch each listing was asked of.
+    struct Branches(std::cell::RefCell<Vec<String>>);
+
+    impl Fetcher for Branches {
+        fn get_file(&self, _: &str, _: &str, f: &str) -> Result<PathBuf> {
+            bail!("no download expected ({f})")
+        }
+        fn list_files(&self, _: &str, revision: &str) -> Result<Vec<String>> {
+            self.0.borrow_mut().push(revision.to_string());
+            Ok(vec!["Demo-Medium.base".to_string()])
+        }
+    }
+
+    /// The pull a notice's command line is, as `basert pull` would read it.
+    fn pull_args_of(command: &str, dry_run: bool) -> PullArgs {
+        let words: Vec<&str> = command.split(' ').collect();
+        assert_eq!(&words[..2], ["basert", "pull"], "{command}");
+        let revision = words
+            .iter()
+            .position(|w| *w == "--revision")
+            .map_or("main", |i| words[i + 1]);
+        PullArgs {
+            id: words[2].into(),
+            profile: None,
+            target: None,
+            revision: revision.into(),
+            file: None,
+            force: words.contains(&"--force"),
+            dry_run,
+        }
+    }
+
+    /// A file taken from a branch other than `main` is looked up on that
+    /// branch, and the command the notice gives takes it from there too:
+    /// without `--revision` the forced pull would replace it with `main`'s
+    /// file of the same name.
+    #[test]
+    fn the_command_for_a_file_from_another_branch_names_that_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (id, file) = ("review/Demo", "Demo-Medium.base");
+        let variant = named_variant(file);
+        let vdir = cache::variant_dir(&root, id, &variant).unwrap();
+        std::fs::create_dir_all(&vdir).unwrap();
+        let path = cache::base_artifact_path(&vdir);
+        std::fs::write(&path, b"BASE").unwrap();
+        write_sidecar_for(
+            &vdir,
+            id,
+            "huggingface",
+            id,
+            None,
+            "dev",
+            &variant,
+            None,
+            Some(OLD_SHA.into()),
+            Some(file),
+        )
+        .unwrap();
+        let reg = MergedRegistry::new(root.clone(), catalog(""));
+
+        let newer: update::Lookup = &|repo, rev, f| {
+            assert_eq!((repo, rev, f), (id, "dev", file));
+            Ok(Some(medium_published(NEW_SHA)))
+        };
+        let command = format!("basert pull {id}:{variant} --revision dev --force");
+        let said = installed_message(&reg, id, &variant, &path, Some(newer));
+        assert!(said.contains(&format!("`{command}`")), "{said}");
+        // `list` gives the same command from the kept check
+        let rows = reg.list(false).unwrap();
+        let footer = list_footer(&rows).unwrap();
+        assert!(footer.ends_with(&format!("\n  {command}")), "{footer}");
+        // and so does a start
+        let said = start_notice(&reg, id, &path, 1_800_000_000, newer).expect("said");
+        assert!(said.contains(&format!("`{command}`")), "{said}");
+
+        // The command, run dry: the file is looked for on `dev` and nowhere else.
+        let hub = Branches(Default::default());
+        pull_with_variant(&reg, &hub, &pull_args_of(&command, true)).unwrap();
+        let asked = hub.0.borrow().clone();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|r| r == "dev"),
+            "{asked:?}"
+        );
+        // Without `--revision`, as the notice read before, it plans `main`'s.
+        let hub = Branches(Default::default());
+        let bare = format!("basert pull {id}:{variant} --force");
+        pull_with_variant(&reg, &hub, &pull_args_of(&bare, true)).unwrap();
+        assert!(hub.0.borrow().iter().all(|r| r == "main"));
+
+        // a branch name that is not one plain shell word is quoted
+        let u = Update {
+            file: file.into(),
+            sha256: NEW_SHA.into(),
+            size_bytes: None,
+            commit: None,
+            revision: Some("it's (new)".into()),
+            unconfirmed: false,
+        };
+        assert_eq!(
+            update_command(id, &variant, &u),
+            format!(r"basert pull {id}:{variant} --revision 'it'\''s (new)' --force")
+        );
+        assert_eq!(shell_word("refs/pr/3"), "refs/pr/3");
+    }
+
+    /// The same bytes pulled again at the commit that has them
+    /// (`--revision <commit> --force`): the notice kept from the branch, whose
+    /// command would put the install back on it, is gone from `basert list`
+    /// and from a start, and neither asks the Hub.
+    #[test]
+    fn a_file_pinned_to_its_commit_is_not_told_to_go_back_to_the_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (id, file) = ("review/Demo", "Demo-Medium.base");
+        let variant = named_variant(file);
+        let vdir = cache::variant_dir(&root, id, &variant).unwrap();
+        std::fs::create_dir_all(&vdir).unwrap();
+        let path = cache::base_artifact_path(&vdir);
+        std::fs::write(&path, b"BASE").unwrap();
+        let installed_at = |revision: &str| {
+            write_sidecar_for(
+                &vdir,
+                id,
+                "huggingface",
+                id,
+                None,
+                revision,
+                &variant,
+                None,
+                Some(OLD_SHA.into()),
+                Some(file),
+            )
+            .unwrap()
+        };
+        installed_at("dev");
+        let reg = MergedRegistry::new(root.clone(), catalog(""));
+        let newer: update::Lookup = &|_, _, _| Ok(Some(medium_published(NEW_SHA)));
+        let t0 = 1_800_000_000;
+
+        // on `dev`: a pull keeps the notice, `list` and a start give it
+        let said = installed_message(&reg, id, &variant, &path, Some(newer));
+        assert!(said.contains("--revision dev --force"), "{said}");
+        assert!(list_footer(&reg.list(false).unwrap())
+            .unwrap()
+            .contains("--revision dev --force"));
+        assert!(start_notice(&reg, id, &path, t0, newer).is_some());
+
+        // the same bytes, pinned
+        installed_at(&"a".repeat(40));
+        let never: update::Lookup = &|_, _, _| panic!("looked up");
+        let rows = reg.list(false).unwrap();
+        assert_eq!(rows[0].update, None);
+        assert_eq!(list_footer(&rows), None);
+        // a start the next day, when the kept notice would be said again
+        assert_eq!(start_notice(&reg, id, &path, t0 + START_EVERY, never), None);
+        assert_eq!(reg.list(false).unwrap()[0].update, None);
+        let said = installed_message(&reg, id, &variant, &path, Some(never));
+        assert!(said.ends_with("(use --force to re-pull)"), "{said}");
+    }
+
+    /// The Hub answering a listing in pages, slowly: a start waits its three
+    /// seconds for all of it and no longer, and a pull, with twenty, gets
+    /// the answer. Three pages of 1.1 s each, the file on the last.
+    #[test]
+    fn a_slow_listing_in_pages_costs_a_start_its_budget_and_no_more() {
+        use base_hub::fetch::{MockAnswer, MockHub};
+        let target = |cursor: usize| match cursor {
+            0 => "/api/models/review/Demo/tree/main?expand=true".to_string(),
+            n => format!("/api/models/review/Demo/tree/main?expand=true&cursor={n}"),
+        };
+        let entry = |path: &str, sha: &str| {
+            format!(
+                r#"[{{"type":"file","oid":"0a","size":136,"path":"{path}",
+                     "lfs":{{"oid":"{sha}","size":64,"pointerSize":136}}}}]"#
+            )
+        };
+        let page = |cursor: usize, body: String, next: Option<usize>| {
+            (
+                target(cursor),
+                MockAnswer {
+                    delay: Duration::from_millis(1100),
+                    body,
+                    next: next.map(target),
+                },
+            )
+        };
+        let hub = MockHub::serve(vec![
+            page(0, entry("a.base", OLD_SHA), Some(1)),
+            page(1, entry("b.base", OLD_SHA), Some(2)),
+            page(2, entry("Demo-Medium.base", NEW_SHA), None),
+        ]);
+        let ask = |budget: Duration| {
+            let endpoint = hub.endpoint.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let got = fetch::published_file_from(
+                    &endpoint,
+                    None,
+                    "review/Demo",
+                    "main",
+                    "Demo-Medium.base",
+                    budget,
+                );
+                (got, started.elapsed())
+            })
+        };
+        let (start, pull) = (ask(START_LOOKUP_TIMEOUT), ask(PULL_LOOKUP_TIMEOUT));
+        let (got, took) = start.join().unwrap();
+        assert!(
+            got.is_err(),
+            "a start got an answer after {took:?}: {got:?}"
+        );
+        assert!(
+            took >= START_LOOKUP_TIMEOUT - Duration::from_millis(200)
+                && took < START_LOOKUP_TIMEOUT + Duration::from_millis(1500),
+            "a start waited {took:?}"
+        );
+        let (got, took) = pull.join().unwrap();
+        assert_eq!(
+            got.unwrap().unwrap().sha256.as_deref(),
+            Some(NEW_SHA),
+            "after {took:?}"
+        );
+        assert!(took < PULL_LOOKUP_TIMEOUT, "{took:?}");
+    }
+
+    #[test]
+    fn a_commit_title_is_one_short_line() {
+        assert_eq!(one_line("a\nb\tc\u{1b}[0m  d"), "a b c [0m d");
+        let long = "x".repeat(150);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), 101);
+        assert!(cut.ends_with('…'));
+        assert_eq!(one_line(&"é".repeat(100)), "é".repeat(100));
     }
 }

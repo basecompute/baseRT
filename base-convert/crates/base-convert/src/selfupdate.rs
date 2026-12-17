@@ -3090,6 +3090,21 @@ fn auto_update_cmd(change: Option<AutoUpdateChange>) -> Result<()> {
     Ok(())
 }
 
+/// `--no-update` was given to this run ([`note_no_update`]).
+static NO_UPDATE_THIS_RUN: AtomicBool = AtomicBool::new(false);
+
+/// Record whether this run was given `--no-update`, for [`looks_off`].
+pub fn note_no_update(no_update: bool) {
+    NO_UPDATE_THIS_RUN.store(no_update, Ordering::Relaxed);
+}
+
+/// Whether this run looks for nothing newer by itself: `--no-update`,
+/// `BASERT_NO_UPDATE` or `BASERT_NO_UPDATE_CHECK`. The look for a newer file
+/// of an installed model ([`base_hub::update`]) follows the same switches.
+pub fn looks_off() -> bool {
+    NO_UPDATE_THIS_RUN.load(Ordering::Relaxed) || silenced(&|k| std::env::var_os(k)).is_some()
+}
+
 /// `argv` without `--no-update` (before a `--`), and whether it was there:
 /// the flag is any command's, so it is taken out before the command sees it.
 pub fn strip_no_update(argv: Vec<OsString>) -> (Vec<OsString>, bool) {

@@ -67,6 +67,61 @@ safetensors sources after a successful conversion; set
 `BASERT_KEEP_HF_SOURCES=1` to keep them (faster re-pulls of another quant
 of the same repo, at the cost of a second multi-GB copy).
 
+A model's publisher can replace a file under the same name (a new MTP head,
+a fixed tokenizer). An installed copy is never replaced on its own, but
+basert says when its source publishes newer bytes than the ones installed
+(the sha256 each pull records against the catalog row's, or the Hub's hash
+of the file it was pulled from):
+
+```
+$ basert pull basecompute/Qwen4-35B-A3B-BaseQuant-V1
+basecompute/Qwen4-35B-A3B-BaseQuant-V1 [file-qwen4-35b-a3b-basequant-v1-medium-…] already installed: …/model.base
+  Hugging Face has a newer Qwen4-35B-A3B-BaseQuant-V1-Medium.base (46.8 GB), changed 2026-12-15: MTP head updated to …
+  `basert pull basecompute/Qwen4-35B-A3B-BaseQuant-V1:file-qwen4-35b-a3b-basequant-v1-medium-… --force` downloads it in place of this copy; BASERT_NO_UPDATE_CHECK=1 turns this check off
+```
+
+`basert pull` of an installed model asks every time; `basert serve`, `chat`,
+`complete` and `bench` started on a terminal ask at most once a day per
+model (a 3-second wait at most) and say what they found once a day;
+`basert list` shows what the last look found (`installed (update)`, and the
+command under the table) without asking. Conversions, installs pinned to a
+commit (`--revision <sha>`) and installs from before pulls recorded a sha256
+are not looked at. `BASERT_NO_UPDATE_CHECK=1`, `BASERT_NO_UPDATE=1`,
+`--no-update` and `HF_HUB_OFFLINE=1` turn the look off, as `--offline` does
+for a start.
+
+The command a notice gives is the one that takes the newer file:
+
+- A file pulled from a branch other than `main` (`--revision dev`) is looked
+  up on that branch, and the command names it (`basert pull <id>:<variant>
+  --revision dev --force`). Without it the pull would take `main`'s file of
+  the same name.
+- For a catalog install the Hub is asked whether it publishes exactly what
+  the catalog row names, which is all a forced pull of a row keeps. When it
+  answers yes, the notice reads `Hugging Face has a newer …`; when it has
+  moved on to a file the catalog does not list yet, nothing is reported
+  until the catalog does.
+- When the Hub was not asked (`basert list` before any pull or start has
+  looked) or did not answer, a catalog install is judged by its row alone.
+  That is a suggestion, not a confirmed update: the notice reads `the
+  catalog lists a newer … (not confirmed with Hugging Face)`, `basert list`
+  says so on the line under its command (the command's own line holds
+  nothing else, so it can be pasted), and `--json` rows carry
+  `"unconfirmed": true`. The pull may find the Hub publishes other bytes and fail its
+  checksum, which leaves the installed file as it is.
+- A catalog install is judged by the row of its variant that this client
+  can run. A variant the catalog now lists for another backend only is no
+  update: the pull would be refused.
+- What a look found is kept for the install as it was looked at: the same
+  bytes from the same repo, file and revision, judged by the same catalog
+  row (its sha256 and, for a bundle in parts, its parts'). Pull the file again from another branch, or pin it to a commit
+  (`--revision <sha> --force`), and the earlier notice is dropped even when
+  the bytes are the same; so is a catalog install's when its row changes.
+- A bundle published in parts (`<name>.base.part-000`, …) is compared by the
+  whole-file sha256 in the manifest beside the parts.
+- The waits (20 s for a pull, 3 s for a start) are for the whole look,
+  however many pages the Hub answers in.
+
 Gated/private repos use the standard HuggingFace token chain
 (`$HF_TOKEN` / `~/.cache/huggingface/token`). Convert-on-pull in the
 public build uses only generic profiles; tuned quantization is delivered
