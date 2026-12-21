@@ -1,6 +1,6 @@
 # BaseRT one-shot installer for Windows.
 #
-#   irm https://raw.githubusercontent.com/basecompute/baseRT/main/install.ps1 | iex
+#   irm https://basecompute.co/install.ps1 | iex
 #
 # Downloads the newest prebuilt engine bundle for Windows x86-64 (AMD ROCm, for
 # the integrated GPU of Strix Halo and Strix Point, through AMD's HIP runtime):
