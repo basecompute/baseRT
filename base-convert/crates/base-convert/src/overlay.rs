@@ -116,10 +116,15 @@ pub struct MergeArgs {
     #[arg(short = 'o', long)]
     pub output: PathBuf,
     /// Write the language model only: leave out the base's mmproj
-    /// (vision / audio towers) and speculator (MTP) sections. The
+    /// (vision / audio towers) and speculator (MTP / GLM nextn) sections. The
     /// provenance keeps the base's record and notes the drop.
     #[arg(long)]
     pub lm_only: bool,
+    /// With `--lm-only`: keep the base's speculator section (and GLM-DSA's
+    /// nextn layer `layers.<num_hidden_layers>.*`) while still leaving out
+    /// `mmproj`.
+    #[arg(long)]
+    pub keep_speculator: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -938,6 +943,7 @@ fn overlay_context(
         q4_passthrough: false,
         quantize_drafter: false,
         keep_drafter_fc_f16: false,
+        drafter_tap_reduce: None,
         speculator_lm_head: false,
         mtp_draft_ranking: None,
         mtp_draft_vocab: None,
@@ -1150,12 +1156,38 @@ pub fn cmd_merge(args: MergeArgs) -> Result<()> {
             replaced.push(t.name.clone());
         }
     }
+    let glm_nextn_prefix: Option<String> = if base.header().arch == "glm_dsa" {
+        base.header()
+            .config
+            .fields
+            .get("num_hidden_layers")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| {
+                let pfx = format!("layers.{n}.");
+                let eh = format!("{pfx}eh_proj.weight");
+                base.header()
+                    .tensors
+                    .iter()
+                    .any(|t| t.name == eh)
+                    .then_some(pfx)
+            })
+    } else {
+        None
+    };
+    let drop_mmproj = args.lm_only;
+    let drop_spec = args.lm_only && !args.keep_speculator;
+    let glm_drop_prefix = if drop_spec {
+        glm_nextn_prefix.as_deref()
+    } else {
+        None
+    };
     let merge_prov = |method: &str| {
         serde_json::json!({
             "base": args.base.display().to_string(),
             "overlays": args.overlays.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "replaced": replaced,
             "lm_only": args.lm_only,
+            "keep_speculator": args.keep_speculator,
             "method": method,
         })
     };
@@ -1180,8 +1212,8 @@ pub fn cmd_merge(args: MergeArgs) -> Result<()> {
     // the overlay's entries at the base's offsets, and only the replaced
     // bytes are written. The full rewrite below needs a whole second bundle
     // on disk (a 360 GB carry's probe = 360 GB more); this needs the overlay.
-    let sections_kept =
-        !args.lm_only || (base.header().mmproj.is_none() && base.header().speculator.is_none());
+    let sections_kept = !(drop_mmproj && base.header().mmproj.is_some())
+        && !(drop_spec && (base.header().speculator.is_some() || glm_nextn_prefix.is_some()));
     let mut patched_header = header.clone();
     let mut in_place_ok = sections_kept;
     let mut patches: Vec<(usize, u64, u64)> = Vec::new(); // (overlay index, file offset, length)
@@ -1277,6 +1309,11 @@ pub fn cmd_merge(args: MergeArgs) -> Result<()> {
         // algo …); the writer reassigns only offset/length. Each tensor's bytes
         // are touched once: mmap slice → payload Vec.
         for t in &base.header().tensors {
+            if let Some(pfx) = glm_drop_prefix {
+                if t.name.starts_with(pfx) {
+                    continue;
+                }
+            }
             let (entry, bytes) = match winner.get(t.name.as_str()) {
                 Some(&i) => {
                     let ov = &overlays[i];
@@ -1295,7 +1332,7 @@ pub fn cmd_merge(args: MergeArgs) -> Result<()> {
                 data: bytes.to_vec(),
             });
         }
-        if let Some(mm) = base.header().mmproj.as_ref().filter(|_| !args.lm_only) {
+        if let Some(mm) = base.header().mmproj.as_ref().filter(|_| !drop_mmproj) {
             writer.set_mmproj_arch(mm.arch.clone());
             writer.set_mmproj_config(mm.config.clone());
             for t in &mm.tensors {
@@ -1306,7 +1343,7 @@ pub fn cmd_merge(args: MergeArgs) -> Result<()> {
                 n_mmproj += 1;
             }
         }
-        if let Some(sp) = base.header().speculator.as_ref().filter(|_| !args.lm_only) {
+        if let Some(sp) = base.header().speculator.as_ref().filter(|_| !drop_spec) {
             writer.set_speculator_arch(sp.arch.clone());
             writer.set_speculator_config(sp.config.clone());
             for t in &sp.tensors {
@@ -2164,6 +2201,7 @@ mod tests {
             overlays: vec![ov.to_path_buf()],
             output: out.to_path_buf(),
             lm_only: false,
+            keep_speculator: false,
         }
     }
 
@@ -2233,5 +2271,122 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["base.base", "out.base", "ov.base"]);
+    }
+
+    #[test]
+    fn merge_keep_speculator_preserves_embedded_and_drops_mmproj() {
+        use crate::embed::fixtures::{header, payload};
+        use base_format::{BaseReader, BaseWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({"hidden_size": 16, "num_hidden_layers": 1, "vocab_size": 32});
+        let base = dir.path().join("base.base");
+        let ov = dir.path().join("ov.base");
+        let out_lm = dir.path().join("out_lm.base");
+        let out_spec = dir.path().join("out_spec.base");
+        let mut w = BaseWriter::create(&base, header("qwen35", cfg.clone())).unwrap();
+        w.add_tensor(payload("layers.0.attention.q.weight", 64, 0x11));
+        w.set_mmproj_arch("qwen35-vision");
+        w.set_mmproj_config(
+            [("num_layers".to_string(), serde_json::json!(1))]
+                .into_iter()
+                .collect(),
+        );
+        w.add_mmproj_tensor(payload("mmproj.w", 32, 0x22));
+        w.set_speculator_arch("qwen35-mtp");
+        w.set_speculator_config(
+            [
+                ("kind".to_string(), serde_json::json!("mtp")),
+                ("num_layers".to_string(), serde_json::json!(1)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        w.add_speculator_tensor(payload("mtp.fc_embed.weight", 32, 0x33));
+        w.finish().unwrap();
+
+        let mut w = BaseWriter::create(&ov, header("qwen35", cfg)).unwrap();
+        w.add_tensor(payload("layers.0.attention.q.weight", 64, 0x44));
+        w.finish().unwrap();
+
+        let mut a = merge_args(&base, &ov, &out_lm);
+        a.lm_only = true;
+        cmd_merge(a).unwrap();
+        let r_lm = BaseReader::open(&out_lm).unwrap();
+        assert!(r_lm.header().mmproj.is_none());
+        assert!(r_lm.header().speculator.is_none());
+
+        let mut a = merge_args(&base, &ov, &out_spec);
+        a.lm_only = true;
+        a.keep_speculator = true;
+        cmd_merge(a).unwrap();
+        let r_sp = BaseReader::open(&out_spec).unwrap();
+        assert!(r_sp.header().mmproj.is_none());
+        let sp = r_sp.header().speculator.as_ref().expect("speculator kept");
+        assert_eq!(sp.tensors.len(), 1);
+        assert_eq!(
+            r_sp.tensor_bytes("mtp.fc_embed.weight").unwrap(),
+            &vec![0x33u8; 32][..]
+        );
+        assert_eq!(
+            r_sp.tensor_bytes("layers.0.attention.q.weight").unwrap(),
+            &vec![0x44u8; 64][..]
+        );
+    }
+
+    #[test]
+    fn merge_keep_speculator_handles_glm_nextn() {
+        use crate::embed::fixtures::{header, payload};
+        use base_format::{BaseReader, BaseWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({"hidden_size": 16, "num_hidden_layers": 1, "vocab_size": 32});
+        let base = dir.path().join("glm.base");
+        let ov = dir.path().join("ov.base");
+        let out_lm = dir.path().join("glm_lm.base");
+        let out_spec = dir.path().join("glm_spec.base");
+        let mut w = BaseWriter::create(&base, header("glm_dsa", cfg.clone())).unwrap();
+        w.add_tensor(payload("layers.0.attention.q.weight", 64, 0x11));
+        w.add_tensor(payload("layers.1.eh_proj.weight", 32, 0x55));
+        w.add_tensor(payload("layers.1.enorm.weight", 16, 0x66));
+        w.finish().unwrap();
+
+        let mut w = BaseWriter::create(&ov, header("glm_dsa", cfg)).unwrap();
+        w.add_tensor(payload("layers.0.attention.q.weight", 64, 0x77));
+        w.finish().unwrap();
+
+        let mut a = merge_args(&base, &ov, &out_lm);
+        a.lm_only = true;
+        cmd_merge(a).unwrap();
+        let r_lm = BaseReader::open(&out_lm).unwrap();
+        let names_lm: Vec<&str> = r_lm
+            .header()
+            .tensors
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names_lm, vec!["layers.0.attention.q.weight"]);
+
+        let mut a = merge_args(&base, &ov, &out_spec);
+        a.lm_only = true;
+        a.keep_speculator = true;
+        cmd_merge(a).unwrap();
+        let r_sp = BaseReader::open(&out_spec).unwrap();
+        let names_sp: Vec<&str> = r_sp
+            .header()
+            .tensors
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names_sp,
+            vec![
+                "layers.0.attention.q.weight",
+                "layers.1.eh_proj.weight",
+                "layers.1.enorm.weight"
+            ]
+        );
+        assert_eq!(
+            r_sp.tensor_bytes("layers.1.eh_proj.weight").unwrap(),
+            &vec![0x55u8; 32][..]
+        );
     }
 }

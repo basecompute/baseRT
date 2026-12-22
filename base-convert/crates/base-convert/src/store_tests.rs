@@ -369,7 +369,7 @@ pub(crate) fn convert(input: &Path, out: &Path, extra: &[&str]) -> Result<()> {
     argv.extend(extra.iter().map(|s| s.to_string()));
     let Args { cmd } = Args::try_parse_from(std::iter::once("basert".to_string()).chain(argv))?;
     match cmd {
-        Cmd::Convert(a) => cmd_convert(a),
+        Cmd::Convert(a) => cmd_convert(*a),
         _ => unreachable!(),
     }
 }
@@ -1029,6 +1029,7 @@ fn merge_and_fakequant_handle_vendor_entries() {
         overlays: vec![ov_p],
         output: merged_p.clone(),
         lm_only: false,
+        keep_speculator: false,
     })
     .unwrap();
     let merged = Bundle::open(&merged_p);

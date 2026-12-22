@@ -2446,6 +2446,7 @@ fn pull_and_convert(
         // head, which has no acceptance measurement.
         quantize_drafter,
         keep_drafter_fc_f16,
+        drafter_tap_reduce: None,
         speculator_lm_head: false,
         mtp_draft_ranking: None,
         mtp_draft_vocab: None,

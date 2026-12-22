@@ -71,7 +71,7 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Convert a source model to `.base`.
-    Convert(ConvertArgs),
+    Convert(Box<ConvertArgs>),
     /// Convert a PEFT LoRA adapter directory to an adapter `.base`
     /// (loadable via `/v1/lora/load` / `baseRT_lora_load`).
     ConvertLora(lora::ConvertLoraArgs),
@@ -245,6 +245,15 @@ struct ConvertArgs {
     /// (the pre-2026-10-19 bundles). The 1/256 fold applies either way.
     #[arg(long, requires = "quantize_drafter")]
     keep_drafter_fc_f16: bool,
+    /// Drafter sidecars (DFlash / DSpark / EAGLE-3): how a hyper-connection
+    /// target (qwen4_exp: 4 residual streams) reduces its streams to the
+    /// drafter's tap rows, recorded in the sidecar header as `tap_reduce`.
+    /// `hc_mix`: the next layer's attention input (learned stream mix; engine
+    /// default when absent — RadixArk Qwen4-35B-A3B-DFlash2). `hc_mean`: the
+    /// unweighted mean of the streams leaving the completed layer (SGLang's
+    /// capture — incoai/Qwen3.8-Flash-Next-DFlash2). No effect on other targets.
+    #[arg(long, value_parser = ["hc_mix", "hc_mean"])]
+    drafter_tap_reduce: Option<String>,
     /// GGUF sources only: copy Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ4_XS and
     /// IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S super-blocks into the bundle VERBATIM
     /// instead of dequantizing and re-packing them.
@@ -807,7 +816,7 @@ fn main() -> Result<()> {
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Formats(a) => cmd_formats(a),
-        Cmd::Convert(a) => cmd_convert(a),
+        Cmd::Convert(a) => cmd_convert(*a),
         Cmd::ConvertLora(a) => lora::cmd_convert_lora(a),
         Cmd::Sign(a) => cmd_sign(a),
         Cmd::Verify(a) => cmd_verify(a),
@@ -2236,6 +2245,16 @@ fn convert_hf_with(
     // primary eos first; append any extra ids from generation_config.json.
     let mut config = config;
     apply_generation_config(input, &mut config);
+    if let Some(r) = ctx.drafter_tap_reduce.as_deref() {
+        let a = mapper.canonical_arch();
+        if !(base_arch::dflash::is_block_drafter_arch(a) || base_arch::dflash::is_eagle3_arch(a)) {
+            bail!("--drafter-tap-reduce applies to drafter sidecars (DFlash / DSpark / EAGLE-3), not {a}");
+        }
+        config
+            .extra_config
+            .insert("tap_reduce".into(), serde_json::json!(r));
+        eprintln!("  drafter: tap_reduce {r} (hyper-connection target tap reduction)");
+    }
 
     if let Some(awq) = ctx.awq_profile.as_ref() {
         if !ctx.awq_skip_fingerprint {
@@ -4293,8 +4312,10 @@ impl TensorProvider for GlmKvbSplitProvider<'_> {
 ///   ([dim, n_taps * dim], the projection of the concatenated target taps)
 ///   → `fc.{i}.weight` per tap, [dim, dim] each, in target_layer_ids order.
 ///
-/// Values are copied column-wise from the bf16 source; every part stays
-/// f16 like the rest of the speculator / drafter tensors.
+/// Values are copied column-wise from the source (f32 here); each part is
+/// then stored like any other tensor of the target scheme — under the
+/// lossless carry (`--target bf16`) that is lossless, as for the rest of the
+/// speculator / drafter tensors.
 struct FcSplitProvider<'a> {
     inner: &'a dyn TensorProvider,
     /// virtual name -> (fused source name, column block index, block count)
@@ -4787,11 +4808,11 @@ fn convert_generic(
             || base_arch::dflash::is_mtp_sidecar_arch(canonical_arch)
         {
             eprintln!(
-                "  drafter: split fused projections into {} column blocks (f16)",
+                "  drafter: split fused projections into {} column blocks",
                 fcs.splits.len()
             );
         } else {
-            eprintln!("  mtp:     split mtp.fc.weight into fc_embed / fc_hidden (f16)");
+            eprintln!("  mtp:     split mtp.fc.weight into fc_embed / fc_hidden");
         }
     }
     let source_names = fcs.rewritten_names();
@@ -5167,7 +5188,17 @@ fn convert_generic(
         // d2t) stays f16.
         // DFlash 2's conv `base_kernel` ([2, K, D]) is read as raw halves,
         // not a projection — it stays f16 (its kernel_projection quantizes).
+        // The lossless carry (`--target bf16`, no profile, not mirroring a
+        // quantized source) carries a speculator / drafter like every other
+        // tensor: bf16 passthrough, f16 where exact, f32 where neither holds
+        // the values (the carry-everything policy autoadd_verify gates). The
+        // format a drafter RUNS at is a quant decision (a pin), not the
+        // carry's; the runtime narrows bf16 / f32 to f16 at load as it does
+        // for the target's own weights.
+        let carry_lossless_all =
+            matches!(target, TargetScheme::Bf16) && ctx.profile.is_none() && !mirror;
         let drafter_f16 = is_drafter_arch
+            && !carry_lossless_all
             && !(ctx.quantize_drafter && mtp_sidecar_head)
             && drafter_tensor_stays_f16(ctx.quantize_drafter, ctx.keep_drafter_fc_f16, canonical);
         let is_spec = spec_names.contains(canonical);
@@ -5589,7 +5620,7 @@ fn convert_generic(
         // what `--mlx-passthrough` promises — they dequantize exactly and
         // store as f16 (BAS-960). See `dequant_to_f16` for why MLX only.
         let src_quantized = mirror && provider.source_is_quantized(src_name);
-        let force_f16 = (is_spec && !spec_quantized)
+        let force_f16 = (is_spec && !spec_quantized && !carry_lossless_all)
             || drafter_f16
             || (canonical_arch == "glm_dsa"
                 && (canonical.ends_with(".k_b_proj.weight")
@@ -8163,6 +8194,8 @@ struct QuantContext {
     quantize_drafter: bool,
     /// --keep-drafter-fc-f16: the drafter's `fc.{i}` taps stay f16 under it.
     keep_drafter_fc_f16: bool,
+    /// --drafter-tap-reduce: the sidecar header's `tap_reduce` (None = omitted).
+    drafter_tap_reduce: Option<String>,
     /// `--speculator-lm-head`: the MTP head gets its own `mtp.lm_head.weight`.
     speculator_lm_head: bool,
     /// `--mtp-draft-ranking`: ranked token ids for the MTP head's drafting
@@ -8259,6 +8292,7 @@ impl QuantContext {
             q4_passthrough: !args.no_mlx_passthrough,
             quantize_drafter: args.quantize_drafter,
             keep_drafter_fc_f16: args.keep_drafter_fc_f16,
+            drafter_tap_reduce: args.drafter_tap_reduce.clone(),
             speculator_lm_head: args.speculator_lm_head,
             mtp_draft_ranking,
             mtp_draft_vocab: args.mtp_draft_vocab,
@@ -9430,6 +9464,7 @@ fn cmd_awq_search(args: AwqSearchArgs) -> Result<()> {
         q4_passthrough: false,
         quantize_drafter: false,
         keep_drafter_fc_f16: false,
+        drafter_tap_reduce: None,
         speculator_lm_head: false,
         mtp_draft_ranking: None,
         mtp_draft_vocab: None,
@@ -9524,9 +9559,13 @@ fn cmd_awq_search(args: AwqSearchArgs) -> Result<()> {
 ///   refusal:      why `foldable` is false — the mapper's declaration, or
 ///                 shapes that do not fold as declared (then the plan's
 ///                 RTN fallback reason)
-///   fold "gamma": + gamma_shift (0|1): the model uses the stored gain g
-///                 as (1+g) — the converter bakes the shift in before it
-///                 scales, so a probe stores (1+g)/s − 1 (1) or g/s (0)
+///   fold "gamma": + gamma_shift (0|1): the runtime uses the STORED gain g
+///                 as (1+g), so a probe that rescales the stored gain writes
+///                 (1+g)/s − 1 (1) or g/s (0). The converter bakes every
+///                 mapper's norm_shift into the stored gain and the engines
+///                 run the plain rmsnorm on it, so this is 0 for the bundles
+///                 it writes; + norm_shift (when nonzero): the shift baked
+///                 into the stored gain, informational
 ///   fold "rows":  + upstream_rows ("all" | "second_half"): the rows of
 ///                 `upstream` that absorb 1/s — every row of a plain
 ///                 up_proj / v_proj / split up stack, the second half of
@@ -9643,6 +9682,9 @@ fn cmd_inventory(args: InventoryArgs) -> Result<()> {
                 match g.fold {
                     FoldKind::Gamma => {
                         v["gamma_shift"] = serde_json::json!(u8::from(g.gamma_shift));
+                        if g.baked_shift != 0.0 {
+                            v["norm_shift"] = serde_json::json!(g.baked_shift);
+                        }
                     }
                     FoldKind::Rows => {
                         v["upstream_rows"] = serde_json::json!(g.upstream_rows.as_str());
@@ -11334,6 +11376,7 @@ mod moe_fold_tests {
             q4_passthrough: false,
             quantize_drafter: false,
             keep_drafter_fc_f16: false,
+            drafter_tap_reduce: None,
             speculator_lm_head: false,
             mtp_draft_ranking: None,
             mtp_draft_vocab: None,
