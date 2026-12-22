@@ -564,7 +564,10 @@ fn qwen35_lists_every_section_and_the_split_mtp_fc() {
         4,
         "the GDN attn group lists in_proj_a/b too"
     );
-    assert_eq!(attn0["gamma_shift"], 1);
+    // gamma_shift describes the STORED gain, which the converter bakes (0); the mapper's +1 shift is the
+    // baked norm_shift.
+    assert_eq!(attn0["gamma_shift"], 0, "{attn0}");
+    assert_eq!(attn0["norm_shift"], 1.0, "{attn0}");
     assert!(attn0["tile"].is_null(), "{attn0}");
 }
 

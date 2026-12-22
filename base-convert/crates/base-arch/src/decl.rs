@@ -131,10 +131,23 @@ pub struct FoldGroup {
     pub foldable: bool,
     /// Why not, when `!foldable` (the fold plan's RTN-fallback reason).
     pub refusal: Option<String>,
-    /// `gamma` folds: the model uses the stored gain `g` as `(1 + g)` (the
-    /// converter's `norm_shift`), so the folded gain is `(1 + g)/s − 1`
-    /// on the source side; `false` when it is used as `g` (stores `g/s`).
+    /// `gamma` folds: the runtime uses the STORED gain `g` as `(1 + g)`, so
+    /// whoever rescales the stored gain writes `(1 + g)/s − 1`; `false` when
+    /// the stored gain is used as `g` (writes `g/s`). The fold probe and the
+    /// fold plan both read and rewrite the gain as the bundle stores it, and
+    /// base-convert bakes every mapper's `norm_shift` into the stored gain
+    /// (the HF and MLX paths add it before packing; a GGUF gain arrives with
+    /// llama.cpp's shift already in), after which the engines run the plain
+    /// `rmsnorm(x) * weight` kernel — so this is `false` for every bundle
+    /// the converter writes, and `baked_shift` records the shift instead.
+    /// (A declaration of `true` on a baked gain made the probe write
+    /// `(2 + g)/s − 1`: Muse Glimmer's attn / mlp groups failed the folds
+    /// check by 60x floor with a correct dataflow, 2026-12-19.)
     pub gamma_shift: bool,
+    /// `gamma` folds: the additive shift the converter bakes into the stored
+    /// gain (the mapper's `norm_shift`; 0 for a plain gain). Informational —
+    /// the stored gain already carries it (`gamma_shift` above).
+    pub baked_shift: f32,
     /// `rows` folds: which rows of `upstream` absorb `1/s`.
     pub upstream_rows: UpstreamRows,
 }
@@ -391,7 +404,10 @@ impl<'a> Declare<'a> {
             Some(s) if s.len() != 1 => (false, Some(format!("{upstream} is not 1-D"))),
             Some(_) => (true, None),
         };
-        let gamma_shift = (self.norm_shift)(&upstream) != 0.0;
+        // The mapper's shift is baked into the stored gain at convert time
+        // (see FoldGroup::gamma_shift): the runtime uses the stored gain as
+        // `g`, so a rescale of the stored gain is `g/s`, never `(1 + g)/s − 1`.
+        let baked_shift = (self.norm_shift)(&upstream);
         self.groups.push(FoldGroup {
             kind,
             layer,
@@ -400,7 +416,8 @@ impl<'a> Declare<'a> {
             consumers: present,
             foldable,
             refusal,
-            gamma_shift,
+            gamma_shift: false,
+            baked_shift,
             upstream_rows: UpstreamRows::All,
         });
     }
@@ -435,6 +452,7 @@ impl<'a> Declare<'a> {
             foldable,
             refusal,
             gamma_shift: false,
+            baked_shift: 0.0,
             upstream_rows,
         });
     }
@@ -464,11 +482,16 @@ impl<'a> Declare<'a> {
 pub mod dense {
     use super::*;
 
-    pub const ATTN_LINEARS: [&str; 4] = [
+    pub const ATTN_LINEARS: [&str; 5] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
         "self_attn.o_proj.weight",
+        // Muse Glimmer's attention output gate: a separate `[n_heads *
+        // head_dim, hidden]` projection over the layer input (`attn_out *=
+        // sigmoid(gate_proj(x))` before o_proj) — a hidden projection the
+        // engine reads through dispatch_gemm, so `linear`, not `other`.
+        "self_attn.gate_proj.weight",
     ];
     pub const MLP_LINEARS: [&str; 3] = [
         "mlp.gate_proj.weight",
@@ -492,7 +515,10 @@ pub mod dense {
         }
     }
 
-    /// `attn` (input_norm → q, k, v) and `o` (v rows → o) of one block.
+    /// `attn` (input_norm → q, k, v, and the attention output gate where the
+    /// block has one: Muse Glimmer's `self_attn.gate_proj` reads the same
+    /// normed layer input, so it takes `s` too — without it the fold moved
+    /// the gate's pre-activation) and `o` (v rows → o) of one block.
     pub fn attn_groups(d: &mut Declare, layer: usize) {
         let p = format!("layers.{layer}.");
         d.gamma(
@@ -503,6 +529,7 @@ pub mod dense {
                 format!("{p}self_attn.q_proj.weight"),
                 format!("{p}self_attn.k_proj.weight"),
                 format!("{p}self_attn.v_proj.weight"),
+                format!("{p}self_attn.gate_proj.weight"),
             ],
         );
         d.rows(
@@ -678,7 +705,10 @@ mod tests {
         let kinds: Vec<&str> = g.iter().map(|x| x.kind).collect();
         assert_eq!(kinds, ["attn", "down", "mlp", "o", "head"]);
         assert!(g.iter().all(|x| x.foldable));
-        assert!(g[0].gamma_shift && g[2].gamma_shift && g[4].gamma_shift);
+        // the mapper's shift is baked into the stored gain: no runtime shift
+        assert!(g.iter().all(|x| !x.gamma_shift));
+        assert!(g[0].baked_shift == 1.0 && g[2].baked_shift == 1.0 && g[4].baked_shift == 1.0);
+        assert!(g[1].baked_shift == 0.0 && g[3].baked_shift == 0.0);
         assert_eq!(g[0].consumers.len(), 3);
         assert_eq!(g[1].upstream, "layers.0.mlp.up_proj.weight");
         assert_eq!(g[1].upstream_rows, UpstreamRows::All);
@@ -690,7 +720,37 @@ mod tests {
         };
         let g = dense::fold_groups(&tensors, &tied, &|_| 0.0);
         assert!(g.iter().all(|x| x.kind != "head"));
-        assert!(g.iter().all(|x| !x.gamma_shift));
+        assert!(g.iter().all(|x| !x.gamma_shift && x.baked_shift == 0.0));
+    }
+
+    #[test]
+    fn gated_attention_block_folds_the_gate_with_qkv() {
+        // Muse Glimmer: `self_attn.gate_proj` reads the input-normed layer
+        // input like q/k/v, so it is a hidden `linear` and an `attn` consumer.
+        let tensors = t(&[
+            ("layers.0.input_norm.weight", &[4]),
+            ("layers.0.self_attn.q_proj.weight", &[4, 4]),
+            ("layers.0.self_attn.k_proj.weight", &[2, 4]),
+            ("layers.0.self_attn.v_proj.weight", &[2, 4]),
+            ("layers.0.self_attn.gate_proj.weight", &[4, 4]),
+            ("layers.0.self_attn.o_proj.weight", &[4, 4]),
+        ]);
+        assert_eq!(
+            dense::class("layers.0.self_attn.gate_proj.weight", &[4, 4]),
+            TensorClass::Linear
+        );
+        let g = dense::fold_groups(&tensors, &ArchConfig::default(), &|_| 1.0);
+        let attn = g.iter().find(|x| x.kind == "attn").unwrap();
+        assert_eq!(
+            attn.consumers,
+            vec![
+                "layers.0.self_attn.gate_proj.weight".to_string(),
+                "layers.0.self_attn.k_proj.weight".to_string(),
+                "layers.0.self_attn.q_proj.weight".to_string(),
+                "layers.0.self_attn.v_proj.weight".to_string(),
+            ]
+        );
+        assert!(!attn.gamma_shift && attn.baked_shift == 1.0);
     }
 
     #[test]
@@ -1032,10 +1092,16 @@ mod mapper_tests {
             4,
             "the GDN attn group lists all four projections"
         );
-        assert!(attn0.gamma_shift, "Qwen3.5 norms are (1 + g)");
+        assert!(
+            !attn0.gamma_shift && attn0.baked_shift == 1.0,
+            "Qwen3.5 norms are (1 + g), baked into the stored gain"
+        );
         let gdn = groups.iter().find(|g| g.kind == "gdn_out").unwrap();
         assert_eq!(gdn.upstream, "layers.0.linear_attn.norm.weight");
-        assert!(!gdn.gamma_shift, "the gated norm is a plain gain");
+        assert!(
+            !gdn.gamma_shift && gdn.baked_shift == 0.0,
+            "the gated norm is a plain gain"
+        );
 
         // MoE (the 35B-A3B): untied, fused gate_up, shared expert
         let mut t = top(false, 64);
@@ -1186,7 +1252,7 @@ mod mapper_tests {
         assert!(groups
             .iter()
             .filter(|g| g.fold == FoldKind::Gamma)
-            .all(|g| g.gamma_shift));
+            .all(|g| !g.gamma_shift && g.baked_shift == 1.0));
 
         // Gemma 4 MoE: PLE + fused experts + router beside the dense FFN
         t.extend(set(&[
